@@ -122,7 +122,7 @@ estimate, altitude, speed and heading, and GPS time. GPS nodes send these detail
 (green, locked) or `GPS --` (searching), and the master posts "GPS lock" / "GPS lost its
 fix" to the events list and the CYDs.
 
-## Marauder V8 master (beta)
+## Marauder V8 master
 
 `pio run -e v8 -t upload` (or **MARAUDER V8** in FIRMWARE). JCMK's Marauder V8: ESP32-C5,
 2.8" ILI9341 touch screen, SD card, GPS, 18650 holder with a charger and fuel gauge.
@@ -155,7 +155,7 @@ screen updates.
 
 Not yet: the activity LED (GPIO 28), the HISTORY tab reading this card directly.
 
-## Stamp-C5 node (beta)
+## Stamp-C5 node
 
 `pio run -e stamp -t upload` (or **M5STACK STAMP-C5** in FIRMWARE). M5Stack's Stamp-C5
 (SKU S016): ESP32-C5HF4, 4 MB flash, no PSRAM, IPEX antenna connector (attach the antenna

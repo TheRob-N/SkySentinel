@@ -71,8 +71,8 @@ and place. Details, sources and credits: [docs/detection.md](docs/detection.md).
 | LilyGO T-Embed CC1101 | ESP32-S3 | Sub-GHz band watch and jamming, screen, jog wheel, LED ring, foxhunt | node, master, standalone |
 | CYD / ESP32-32E 2.8" | ESP32 | Touch dashboard, SD log, Classic Bluetooth, speaker, optional GPS | node |
 | ESP32-WROOM-32 DevKit | ESP32 | Classic Bluetooth, more Wi-Fi ears | node |
-| Marauder V8 | ESP32-C5 | A C5 master with its own touch dashboard, GPS, SD card and battery (beta) | master, standalone, node |
-| M5Stack Stamp-C5 | ESP32-C5 | A tiny C5 node: 2.4 + 5 GHz Wi-Fi and Bluetooth in a 2 cm square (beta) | node |
+| Marauder V8 | ESP32-C5 | A C5 master with its own touch dashboard, GPS, SD card and battery | master, standalone, node |
+| M5Stack Stamp-C5 | ESP32-C5 | A tiny C5 node: 2.4 + 5 GHz Wi-Fi and Bluetooth in a 2 cm square | node |
 
 Every board of a kind runs the same firmware. Whether it's standalone, the master or a
 node is a setting, so changing roles never needs a reflash. Board guides:

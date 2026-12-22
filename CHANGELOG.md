@@ -4,6 +4,8 @@
 
 Flash every board: the link, screen and tracker changes touch all of them.
 
+- **Marauder V8 and Stamp-C5 out of beta** on the site, in the docs and the README.
+
 - **V8 no longer sluggish.** The screen and the SD card now run in a task of their own. A full redraw
   used to hold up the master's loop for most of a second (slow passes of 750 to 1000 ms), which also
   made taps lag or get lost. The `v8` command shows whether the screen task is running.
