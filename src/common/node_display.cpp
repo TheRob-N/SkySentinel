@@ -1,4 +1,5 @@
 #ifdef SS_DISPLAY_ST7735
+#include "ss_version.h"
 #include "node_display.h"
 
 #include <Adafruit_GFX.h>
@@ -41,6 +42,7 @@ class Panel : public Adafruit_ST7735 {
 static SPIClass tftSpi(HSPI);  // the LoRa radio has the other SPI bus
 static Panel tft(&tftSpi);
 static bool ok_ = false, on_ = true;
+static bool drawnLines_ = false;   // the status lines on screen match lineShown_ (cleared by a full redraw)
 static Info last_;
 static bool drawn_ = false;
 
@@ -52,11 +54,22 @@ static constexpr uint16_t ACCENT = 0x4E5D;  // #48C9E8
 static constexpr uint16_t WARN = 0xF547;    // #F2A93B
 static constexpr uint16_t CRIT = 0xFB4B;    // #FF6B5E
 
-static void line(int y, uint16_t color, const char* text) {
-  tft.fillRect(0, y, 160, 14, BG);
+// One status line, redrawn only when it changes and drawn over itself (text with its own
+// background, padded), so the once-a-second update doesn't blink. cols: how far to pad.
+static char lineShown_[5][28];
+static uint16_t lineColor_[5];
+static void line(int y, uint16_t color, const char* text, int cols = 26) {
+  const int k = (y - 17) / 14;
+  char b[28];
+  snprintf(b, sizeof(b), "%-*.*s", cols, cols, text);
+  if (k >= 0 && k < 5) {
+    if (drawnLines_ && lineColor_[k] == color && strcmp(lineShown_[k], b) == 0) return;
+    snprintf(lineShown_[k], sizeof(lineShown_[k]), "%s", b);
+    lineColor_[k] = color;
+  }
   tft.setCursor(4, y + 3);
-  tft.setTextColor(color);
-  tft.print(text);
+  tft.setTextColor(color, BG);
+  tft.print(b);
 }
 
 // The logo is light text on black in the art: brightness is taken as coverage and blended
@@ -193,6 +206,7 @@ void update(const Info& in) {
     tft.fillRect(0, 0, 160, 16, BG);
     drawLogoTiny(4, 3);
     drawn_ = true;
+    drawnLines_ = false;   // every line again
     last_ = Info();
     last_.role = nullptr;  // forces the header to redraw
   }
@@ -234,14 +248,21 @@ void update(const Info& in) {
   else snprintf(buf, sizeof(buf), "BLE %u%% WiFi ch6%s", in.ble_duty, g);
   line(31, in.gps >= 3 ? TEXT : MUTED, buf);
   // Line 3: LoRa
-  if (in.lora) snprintf(buf, sizeof(buf), "LoRa %.10s %lu pk", in.lora_on, (unsigned long)in.lora_packets);
+  if (in.lora) snprintf(buf, sizeof(buf), "LoRa %.7s %lu pk", in.lora_on, (unsigned long)in.lora_packets);
   else snprintf(buf, sizeof(buf), "LoRa off");
-  line(45, in.lora ? MUTED : 0x4208, buf);
+  buf[19] = 0;   // keep clear of the version on the right
+  line(45, in.lora ? MUTED : 0x4208, buf, 19);   // stops short of the version on the right
+  if (!drawnLines_) {
+    tft.setTextColor(0x4208, BG);   // the firmware it runs, right-aligned
+    tft.setCursor(156 - (int)strlen("v" SS_RELEASE) * 6, 48);
+    tft.print("v" SS_RELEASE);
+  }
   // Line 4: counts + uptime
   fmtUptime(up, sizeof(up), in.uptime_s);
   if (!strcmp(in.role, "NODE")) snprintf(buf, sizeof(buf), "Sent %lu  up %s", (unsigned long)in.sent, up);
   else snprintf(buf, sizeof(buf), "Now %lu/%lu  up %s", (unsigned long)in.sent, (unsigned long)in.session, up);
   line(59, MUTED, buf);
+  drawnLines_ = true;
   (void)CRIT;
   last_ = in;
 }

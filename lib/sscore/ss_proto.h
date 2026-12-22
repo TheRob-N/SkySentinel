@@ -55,6 +55,8 @@ enum NodeCmd : uint8_t {
   NC_UNPAIR   = 4,  // FORGET on the master: drop the cluster key, wait to be paired again
   NC_SD_FORMAT = 5, // erase and format the node's SD card. arg = request token (the master repeats
                     // commands for a while; the node formats once per token)
+  NC_RING     = 7,  // make a tracker near this node play its sound: text = its address (6 bytes),
+                    // arg = 1 random / 0 public address. Answered with MSG_EVENT EV_RING.
   NC_CHANNEL  = 6,  // the cluster is moving its link to channel arg (1, 6 or 11): follow in a few seconds
 };
 constexpr size_t kMaxLabel = 20;
@@ -155,6 +157,7 @@ enum SightingFlags : uint8_t {
 
 enum HwType : uint8_t {
   HW_UNKNOWN = 0, HW_C5_DEVKIT = 1, HW_MARAUDER_V8 = 2, HW_CYD = 3, HW_SBC = 4, HW_HELTEC_TRACKER = 5, HW_ESP32_DEVKIT = 6, HW_TEMBED_CC1101 = 7,
+  HW_STAMP_C5 = 8,   // M5Stack Stamp-C5: ESP32-C5HF4, 4 MB flash, no PSRAM, blue LED on G28
 };
 
 enum Caps : uint8_t {
@@ -185,7 +188,23 @@ enum EventType : uint8_t {
   EV_CSA_SPOOF      = 9,  // fake "switch channel" beacons for a network (src = its BSSID): channel = heard on,
                           // count = fake beacons, dst[0] = the channel they push clients to
   EV_SAE_FLOOD      = 10, // WPA3 handshake (SAE commit) flood at an access point (dst): channel, count = per second
+  EV_RING           = 11, // RING on a tracker (src): channel = RingResult, count = RingKind
 };
+// RING (make a tracker play its sound, to find one hidden on you). Trackers only allow it
+// from a stranger when they're away from their owner ("separated"): that's the stalking case.
+enum RingResult : uint8_t {
+  RING_RINGING = 0,     // it said yes: listen
+  RING_REFUSED = 1,     // it said no: near its owner (not separated), so it won't ring for a stranger
+  RING_NOT_TRACKER = 2, // connected, but it has no sound service we know (not an AirTag / Find My / DULT tracker)
+  RING_NO_CONNECT = 3,  // no connection (out of range, changed address, busy, or doesn't accept them)
+  RING_BUSY = 4,        // this board is already connecting to something
+  RING_SENT = 5,        // asked; it didn't say either way
+};
+enum RingKind : uint8_t { RK_NONE = 0, RK_AIRTAG = 1, RK_DULT = 2 };
+inline const char* ringResultName(uint8_t r) {
+  return r == RING_RINGING ? "ringing" : r == RING_REFUSED ? "refused" : r == RING_NOT_TRACKER ? "not_tracker"
+       : r == RING_NO_CONNECT ? "no_connect" : r == RING_BUSY ? "busy" : r == RING_SENT ? "sent" : "?";
+}
 
 struct Header {
   uint16_t magic   = kMagic;
@@ -227,6 +246,7 @@ enum NodeFlags : uint8_t {
   NF_LONG_RANGE  = 0x02,  // talk to the master in Espressif Long Range (LR) mode
   NF_PROBES      = 0x04,  // send the networks phones ask for by name (opt-in on the master's page)
   NF_LR_FAST     = 0x08,  // with NF_LONG_RANGE: the 500 kbit/s LR rate (half the airtime, a bit less range)
+  NF_STEALTH     = 0x10,  // screen and LED dark, no beeps, alerts don't wake it (a held touch still does)
 };
 
 struct Config {  // 18 bytes + optional trailing fields (older nodes ignore them)
@@ -242,8 +262,20 @@ struct Config {  // 18 bytes + optional trailing fields (older nodes ignore them
   char     label[kMaxLabel + 1] = {0};  // the name given to this node on the master (optional)
   uint8_t  lora_mode     = 0;     // LoRa boards: what to listen to (ss_lora.h LoraMode, 0 = auto)
   uint8_t  lora_slot     = 0;     //   Meshtastic frequency slot, 1-based (0 = the preset's default)
+  uint8_t  screen_auto   = 0;     // screen turns off after this long untouched (ScreenAuto; 2.2.1)
+  uint8_t  alert_wake    = 1;     // which alerts wake a sleeping screen (AlertWake; absent = critical)
 };
-constexpr size_t kMaxConfigSize = 18 + 1 + 1 + kMaxLabel + 2 + 2;
+constexpr size_t kMaxConfigSize = 18 + 1 + 1 + kMaxLabel + 2 + 2 + 2;
+
+// Screen auto-off and alert wake (Config, and the V8 / CYD's own settings)
+enum ScreenAuto : uint8_t { SA_NEVER = 0, SA_30S = 1, SA_1MIN = 2, SA_5MIN = 3, SA_15MIN = 4, SA_COUNT = 5 };
+inline uint32_t screenAutoMs(uint8_t a) {
+  return a == SA_30S ? 30000u : a == SA_1MIN ? 60000u : a == SA_5MIN ? 300000u : a == SA_15MIN ? 900000u : 0u;
+}
+inline const char* screenAutoName(uint8_t a) {
+  return a == SA_30S ? "30s" : a == SA_1MIN ? "1m" : a == SA_5MIN ? "5m" : a == SA_15MIN ? "15m" : "never";
+}
+enum AlertWake : uint8_t { AW_ALL = 0, AW_CRITICAL = 1, AW_NONE = 2 };
 
 // Pairing (see ss_pair.h). Sent in the clear: the public keys are public, and the
 // cluster key travels sealed with the X25519 shared secret.
@@ -482,6 +514,8 @@ bool   decodeConfig(const uint8_t* p, size_t n, Config& m);
 constexpr uint8_t kDashThreats = 5;
 constexpr uint8_t kDashText = 26;
 constexpr uint8_t kDashAlertText = 36;
+constexpr uint8_t kDashAskText = 20, kDashAskFw = 12;
+enum AskState : uint8_t { AS_NONE = 0, AS_ASKING, AS_ANSWERED, AS_NO_ANSWER, AS_BUSY };
 enum DashThreatFlag : uint8_t { DT_FOLLOWING = 0x01, DT_STRONG = 0x02, DT_QUIET = 0x04 /* not heard for 10 s */ };
 struct DashThreat {
   uint8_t category = CAT_NONE;
@@ -512,6 +546,11 @@ enum DashCmd : uint8_t {
   DC_TOGGLE_CAT = 1,  // arg = category
   DC_DEPLOY = 2,      // arg = Deployment
   DC_VIEW = 3,        // arg = DashView it has open, offset = first row, id = device (detail)
+  DC_IDENTIFY = 4,    // id = node: flash its screen / LED ("locate")
+  DC_NODE_SCREEN = 5, // id = node, arg = ScreenSetting (follow / on / off / stealth)
+  DC_NODE_AUTO = 6,   // id = node, arg = ScreenAuto (screen off after so long untouched)
+  DC_RING = 7,        // id = device (DashDetail id): RING it (make a tracker play its sound)
+  DC_ASK = 8,         // id = device: ASK it (connect, read its name, maker, model, battery)
 };
 struct DashCommand {
   uint8_t cmd = 0;
@@ -527,7 +566,8 @@ constexpr uint8_t kDashRows = 6;
 constexpr uint8_t kDashEvents = 5;
 constexpr uint8_t kDashNodes = 6;
 constexpr uint8_t kDashLabel = 12;
-enum DashRowFlag : uint8_t { DR_STRONG = 0x01, DR_FOLLOWING = 0x02, DR_RANDOM = 0x04, DR_SPOOFED = 0x08 };
+enum DashRowFlag : uint8_t { DR_STRONG = 0x01, DR_FOLLOWING = 0x02, DR_RANDOM = 0x04, DR_SPOOFED = 0x08,
+                             DR_SEPARATED = 0x10, DR_NEAR_OWNER = 0x20 };   // a tracker's word on its owner
 struct DashDevRow {
   uint32_t id = 0;
   uint8_t  category = CAT_NONE;
@@ -554,6 +594,11 @@ struct DashDetail {
   uint32_t age_s = 0, first_s = 0, hits = 0;
   char     sig[kDashText + 1] = {0};
   char     name[kMaxName + 1] = {0};
+  // The master's last ASK of this device (sent after the rest; older masters leave it off)
+  uint8_t  ask = 0;          // AskState
+  char     ask_maker[kDashAskText + 1] = {0}, ask_model[kDashAskText + 1] = {0}, ask_fw[kDashAskFw + 1] = {0};
+  uint8_t  ask_batt = 255;   // %, 255 = didn't say
+  uint8_t  ask_svcs = 0;     // services it lists
 };
 struct DashEvent {
   uint8_t  level = 0;       // 0 info, 1 notice, 2 alert
@@ -566,7 +611,8 @@ struct DashEvents {
   uint8_t  n = 0;
   DashEvent ev[kDashEvents];
 };
-enum DashNodeFlag : uint8_t { DN_ONLINE = 0x01, DN_MASTER = 0x02, DN_ACK = 0x04 };
+enum DashNodeFlag : uint8_t { DN_ONLINE = 0x01, DN_MASTER = 0x02, DN_ACK = 0x04,
+                              DN_DARK = 0x08 /* its screen / LED is off (stealth) */ };
 struct DashNode {
   uint16_t id = 0;
   uint8_t  hw = 0, flags = 0, caps = 0, chans = 0, duty = 0;
@@ -576,7 +622,10 @@ struct DashNode {
   uint16_t heap_kb = 0, losses = 0;
   uint32_t up_s = 0;
   char     label[kDashLabel + 1] = {0};
+  uint8_t  scr = 0;         // its screen settings: ScreenSetting (bits 0-1) | ScreenAuto << 2 (2.2.1, trailing)
 };
+// A node's screen (or LED) setting on the master
+enum ScreenSetting : uint8_t { SS_FOLLOW = 0, SS_ON = 1, SS_OFF = 2, SS_STEALTH = 3 };
 struct DashNodes {
   uint8_t  total = 0, offset = 0, n = 0;
   DashNode nodes[kDashNodes];

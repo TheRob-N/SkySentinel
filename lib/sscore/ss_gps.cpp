@@ -390,7 +390,11 @@ bool GpsWatch::update(const GpsSnap& s, uint32_t now, Event& ev) {
   } else if (had_pos_ && now - pos_ms_ > 10000) {
     had_pos_ = false;   // fix lost for a while: compare afresh when it's back
   }
-  if (s.has_utc) {
+  // The clock only counts with a real fix (4+ satellites in it). With fewer the receiver's
+  // time comes from its own estimate and jumps when it reacquires, which isn't spoofing
+  // (Heltec, Dec 2026: "clock jump" with 2 satellites). Compare afresh after a weak spell.
+  if (s.has_utc && s.used < 4) had_utc_ = false;
+  if (s.has_utc && s.used >= 4) {
     const int64_t off = (int64_t)s.utc - (int64_t)(now / 1000);
     if (had_utc_) {
       const int64_t d = off - utc_off_;

@@ -28,6 +28,9 @@
 //   deploy stationary|mobile|portable   following alerts when moving, lingering when not
 //   screens on|off                  master: node screens (Heltec) on or off
 //   screen on|off                   this board's own screen (Heltec as standalone / master)
+//   wake alerts all|critical|none   master: which alerts wake sleeping screens (whole cluster)
+//   myscreen on|off|stealth         the V8's own screen;  myautooff never|30s|1m|5m|15m
+//   node <ID> screen on|off|stealth|auto, node <ID> autooff never|30s|1m|5m|15m
 //   inspect <mac>|off               stream one device's raw adverts (web UI detail view)
 //   query <mac> r|p                 connect to ONE device, read its name/maker/model/battery
 //   wifi on|off <password|-> <name> Wi-Fi access point serving the web UI (reboots)
@@ -53,7 +56,10 @@ extern "C" bool ssPsramTest(void) __asm__("esp_psram_extram_test");
 #endif
 // Note: the Arduino core hides CONFIG_SPIRAM unless BOARD_HAS_PSRAM is defined (and then
 // never starts PSRAM at all), so every C5 build defines it (platformio.ini).
-#if CONFIG_IDF_TARGET_ESP32C5 && !defined(SS_PSRAM_RESCUE)
+// SS_NO_PSRAM: a C5 with no PSRAM fitted (Stamp-C5). There, asking the core to start
+// PSRAM makes it probe a missing chip a second time, which can leave the flash cache in a
+// state that crashes the USB serial interrupt during boot.
+#if CONFIG_IDF_TARGET_ESP32C5 && !defined(SS_PSRAM_RESCUE) && !defined(SS_NO_PSRAM)
 #error "C5 build without PSRAM support: add -DBOARD_HAS_PSRAM"
 #endif
 
@@ -84,6 +90,11 @@ extern "C" bool ssPsramTest(void) __asm__("esp_psram_extram_test");
 #ifdef SS_SUBGHZ
 #include "subghz_node.h"  // T-Embed CC1101: sub-GHz band watch
 #endif
+#ifdef SS_V8
+#include "cyd_sd.h"   // the V8's SD card (shares the screen's SPI bus)
+#include "cyd_ui.h"   // the CYD's touch dashboard, on the V8's own screen
+#include "v8_hw.h"    // battery gauge, I2C
+#endif
 
 using namespace ss;
 
@@ -105,7 +116,11 @@ static constexpr uint32_t kHeartbeatEveryMs = 5000;
 static constexpr uint32_t kCoreLostMs = 20000;    // node: no CONFIG / WELCOME refresh, re-pair
 static constexpr uint32_t kNodeTimeoutMs = 15000; // master: node silent this long = offline
 static constexpr uint32_t kListenWindowMs = 60;   // node: listen this long for the master's reply
-static constexpr uint32_t kBeatListenMs = 400;  // the master answers each heartbeat; a busy master can take a few hundred ms
+static constexpr uint32_t kBeatListenMs = 1000; // the master answers each heartbeat; the listen ends once it has
+// Node: no CONFIG for this long, check in every second with a longer listen, instead of the
+// usual 5 s, before kCoreLostMs gives up. A T-Embed scanning Bluetooth full time lost the
+// master in bursts (about 45 min every 4 h) while a re-pair always worked at once.
+static constexpr uint32_t kQuietCheckMs = 8000, kQuietBeatMs = 1000, kQuietListenMs = 1500;
 static constexpr uint32_t kHelloListenMs = 150;   // ...and after a hello, for the WELCOME    // ...longer after a heartbeat (the master may be busy
                                                   //    streaming to a browser before it answers)
 static constexpr uint32_t kUnconfiguredBeatMs = 1000;  // node: check in this often until it has a CONFIG
@@ -274,6 +289,7 @@ static volatile bool bleHeld = false;  // node: BLE paused so the radio can hear
 // Status for the node's own screen and the master's NODES panel
 static int8_t masterRssi = -127;      // node: how well we hear the master
 static char nodeLabel[kMaxLabel + 1] = {0};  // node: the name it was given on the master
+static char myLabel[kMaxLabel + 1] = {0};    // master / standalone: its own name ("label <name>")
 static uint32_t identifyUntil = 0;    // node: flash screen / LED until then
 static uint32_t sightingsSent = 0;    // node: sightings reported to the master
 static uint8_t battPct = 255;         // 0-100 %, 254 = on USB from a computer, 255 = no battery / can't tell
@@ -286,17 +302,39 @@ static uint8_t battPct = 255;         // 0-100 %, 254 = on USB from a computer, 
 #define SS_GPS_VEXT 3
 #endif
 static Nmea gps;
+#ifndef SS_GPS_BAUD
+#define SS_GPS_BAUD 115200
+#endif
+// Receivers that ship at another speed (the V8's ATGM336H: 9600, or 115200 once Marauder
+// has switched it): with no good sentence for 3 s, try the next speed.
+static const uint32_t kGpsBauds[] = {SS_GPS_BAUD, 9600, 115200, 38400};
+static uint8_t gpsBaudIdx = 0;
+static uint32_t gpsBaudSince = 0, gpsGoodAt = 0;
 static void gpsBegin() {
+#ifdef SS_GPS_VEXT
   pinMode(SS_GPS_VEXT, OUTPUT);
   digitalWrite(SS_GPS_VEXT, HIGH);
+#endif
+#ifdef SS_GPS_RESET
   pinMode(SS_GPS_RESET, OUTPUT);
   digitalWrite(SS_GPS_RESET, HIGH);
+#endif
   Serial1.setRxBufferSize(2048);  // the node listens for the master up to 200 ms at a time
-  Serial1.begin(115200, SERIAL_8N1, SS_GPS_RX, SS_GPS_TX);
+  Serial1.begin(SS_GPS_BAUD, SERIAL_8N1, SS_GPS_RX, SS_GPS_TX);
+  gpsBaudSince = millis();
 }
 static void gpsPoll(uint32_t now) {
   while (Serial1.available()) gps.feed((char)Serial1.read(), now);
+  if (gps.sentences() != gpsGoodAt) { gpsGoodAt = gps.sentences(); gpsBaudSince = now; return; }
+#ifdef SS_GPS_BAUD_SEARCH
+  if (gps.sentences() == 0 && now - gpsBaudSince > 3000) {   // nothing readable yet: next speed
+    gpsBaudIdx = (uint8_t)((gpsBaudIdx + 1) % (sizeof(kGpsBauds) / sizeof(kGpsBauds[0])));
+    Serial1.updateBaudRate(kGpsBauds[gpsBaudIdx]);
+    gpsBaudSince = now;
+  }
+#endif
 }
+static uint32_t gpsBaud() { return kGpsBauds[gpsBaudIdx]; }
 // GPS jamming / spoofing watch: a snapshot a second; an alarm waits here for flushReports.
 static GpsWatch gpsWatch;
 static Event gpsEvent;
@@ -333,6 +371,12 @@ static uint8_t readBattery() {
 }
 #endif
 static bool nodeScreens = true;       // master: node screens on (sent in CONFIG)
+static uint8_t alertWake = AW_CRITICAL;   // master: which alerts wake sleeping screens (sent in CONFIG)
+static uint8_t myScreen = SS_ON;      // this board's own screen when it isn't a node (V8): on / off / stealth
+static uint8_t myAuto = SA_NEVER;     //   and its auto-off
+static uint8_t parseScreenAuto(const String& v) {
+  return v == "30s" ? SA_30S : v == "1m" ? SA_1MIN : v == "5m" ? SA_5MIN : v == "15m" ? SA_15MIN : SA_NEVER;
+}
 static bool linkLr = false;
 static uint32_t readmits = 0;
 static String psramNote = "none";
@@ -370,9 +414,28 @@ static size_t keepImportant(Sighting* x, size_t n) {
 // otherwise had every node sending non-stop). What doesn't fit is dropped and counted.
 static constexpr uint32_t kMinReportGapMs = 100;
 static uint32_t loopMaxMs = 0, slowPasses = 0;
-enum LoopPhase : uint8_t { LP_SERIAL, LP_WEB, LP_HITS, LP_RADIO, LP_REPORT, LP_MAINTAIN, LP_LOG, LP_OUTPUT, LP_COUNT };
-static const char* const kPhaseNames[LP_COUNT] = {"serial", "web", "hits", "radio", "ingest", "maintain", "log", "output"};
+enum LoopPhase : uint8_t { LP_SERIAL, LP_WEB, LP_HITS, LP_RADIO, LP_REPORT, LP_MAINTAIN, LP_LOG, LP_OUTPUT, LP_SCREEN, LP_COUNT };
+static const char* const kPhaseNames[LP_COUNT] = {"serial", "web", "hits", "radio", "ingest", "maintain", "log", "output", "screen"};
 static uint32_t phaseMs[LP_COUNT];
+// Slow passes by the phase that took longest in them ("slowby" in the status, same order
+// as kPhaseNames), and the free-memory low point with the pass it happened in, so a slow
+// or memory-hungry spell can be pinned down from the status alone (2.1.8: the 2.1.7
+// master had 2304 slow passes and a 20 KB low while nothing was logging it).
+static uint32_t slowBy[LP_COUNT];
+static uint32_t heapLowKb = 0, heapLowAt = 0;
+static uint8_t heapLowPhase = 0xFF;
+// A failed allocation is what a memory dip turns into: keep the last one (size, kind of
+// memory, who asked) for the status and a log line, so the next logs say what ran short.
+static uint32_t lastFailLog = 0;
+static volatile uint32_t allocFails = 0, allocFailSize = 0, allocFailCaps = 0;
+static const char* volatile allocFailFn = nullptr;
+static void onAllocFail(size_t size, uint32_t caps, const char* fn) {
+  ++allocFails;
+  allocFailSize = size;
+  allocFailCaps = caps;
+  allocFailFn = fn;
+}
+
 static uint32_t phaseMark = 0;
 static inline void phaseEnd(LoopPhase p) { const uint32_t t = millis(); phaseMs[p] += t - phaseMark; phaseMark = t; }          // master: offline nodes taken back on their own frames           // master: Long Range link to nodes that can do it
 static bool localScreen = true;       // this board's own screen, when it isn't a node
@@ -380,6 +443,30 @@ static volatile bool queryDone = false;
 static char queryMacStr[18];
 static uint8_t queryAddrType = 0;
 static String queryJson;          // result, built in the task, printed by loop()
+// The last ASK, for the screens' detail page (the V8's own, a CYD's): which device, and what
+// it said. askNext is filled by the task; loop() copies it over when the task is done.
+struct AskResult {
+  uint8_t addr[6] = {0};
+  uint8_t state = AS_NONE;
+  char maker[kDashAskText + 1] = {0}, model[kDashAskText + 1] = {0}, fw[kDashAskFw + 1] = {0};
+  uint8_t batt = 255, svcs = 0;
+};
+static AskResult askLast, askNext;
+static void askCopy(char* dst, size_t cap, const std::string& v) {
+  size_t n = 0;
+  for (unsigned char c : v) {
+    if (n + 1 >= cap) break;
+    if (c >= 0x20 && c < 0x7F) dst[n++] = (char)c;   // the screens' font: plain ASCII
+  }
+  while (n && dst[n - 1] == ' ') --n;
+  dst[n] = '\0';
+}
+// RING: connect to a tracker and ask it to play its sound (shares queryBusy with "query")
+static uint8_t ringMac[6];
+static uint8_t ringAddrType = 0;
+static volatile bool ringDone = false;
+static Event ringEv;              // the result, built in the task, sent / shown by loop()
+static bool startRing(const uint8_t mac[6], bool random);
 static Name queryName;            // device name to put in the table, if one came back
 static bool needAssign = false;
 static uint32_t badAuth = 0, badFrames = 0;
@@ -395,6 +482,11 @@ static bool corePinned = false;
 static bool paired = false;
 static uint8_t coreMac[6];
 static uint32_t lastCoreContact = 0;
+static uint32_t quietChecks = 0, quietSaves = 0;   // node: quiet spells, and those a check-in ended
+// How long the master takes to answer a heartbeat (the CONFIG back): the listen after a
+// heartbeat ends 40 ms after it comes, so a long window costs Bluetooth time only when needed.
+static uint32_t beatSentMs = 0, beatLastMs = 0, beatMaxMs = 0, configAtMs = 0;
+static bool quietNow = false;
 // Health, reported in every heartbeat so the master can show why a node dropped out.
 static constexpr uint32_t kNoMasterRebootMs = 5 * 60 * 1000;  // node: restart after this long alone
 // ...but a sudden loss with a strong link has always been this node's radio getting stuck
@@ -779,9 +871,11 @@ static void rememberLr(bool lr, bool fast) {
 }
 
 static void applyConfig(const Config& c) {
-#ifdef SS_HAS_DISPLAY
-  if (runRole == RUN_NODE && c.cfg_version) display::setOn(!(c.node_flags & NF_DISPLAY_OFF));
+#if defined(SS_DISPLAY_TEMBED)
+  if (runRole == RUN_NODE && c.cfg_version)
+    display::setRules(c.node_flags & NF_DISPLAY_OFF, c.node_flags & NF_STEALTH, c.screen_auto, c.alert_wake);
 #endif
+  // (Heltec: heltecScreen() below follows the same rules every loop)
   // Long Range link to the master, when the master turned it on
   if (runRole == RUN_NODE && paired && c.cfg_version) {
     espLink.setLrFast((c.node_flags & NF_LR_FAST) != 0);
@@ -934,6 +1028,7 @@ static void sendHello() {
 }
 
 static void sendHeartbeat() {
+  beatSentMs = millis() | 1;
   Heartbeat hb;
   hb.uptime_s = millis() / 1000;
   hb.cfg_version = cfg.cfg_version;
@@ -1049,6 +1144,23 @@ static void nodeHandlePacket(const RxPacket& p) {
         identifyUntil = millis() + (uint32_t)(c.arg ? c.arg : 10) * 1000;
         Out.println("[node] identify requested by the master");
       }
+    } else if (c.cmd == NC_RING && c.len == 6) {
+      // The master repeats a command for ~16 s: ring once per tracker
+      static uint8_t last[6];
+      static uint32_t lastMs = 0;
+      if (memcmp(last, c.text, 6) != 0 || millis() - lastMs > 30000) {
+        memcpy(last, c.text, 6);
+        lastMs = millis();
+        Out.println("[node] RING requested by the master");
+        if (!startRing((const uint8_t*)c.text, c.arg)) {
+          Event ev;
+          ev.type = EV_RING;
+          memcpy(ev.src, c.text, 6);
+          ev.channel = RING_BUSY;
+          uint8_t buf[32];
+          espLink.send(coreMac, MSG_EVENT, myId, buf, encodeEvent(ev, buf, sizeof(buf)));
+        }
+      }
     } else if (c.cmd == NC_LABEL && strcmp(nodeLabel, c.text) != 0) {
       memcpy(nodeLabel, c.text, sizeof(nodeLabel));
       Out.printf("[node] the master calls this node \"%s\"\n", nodeLabel);
@@ -1076,7 +1188,21 @@ static void nodeHandlePacket(const RxPacket& p) {
     if (!paired || memcmp(coreMac, p.src, 6) != 0) return;
     Config c;
     if (!decodeConfig(pl, n, c)) return;
+    if (quietNow) {
+      quietNow = false;
+      ++quietSaves;
+      const uint32_t q = (millis() - lastCoreContact) / 1000;
+      if (q >= 12)   // the short ones are counted in the status ("quiet"), not logged one by one
+        Out.printf("[node] the master answered after %lu s quiet (%lu of %lu quiet spells ended this way)\n",
+                   (unsigned long)q, (unsigned long)quietSaves, (unsigned long)quietChecks);
+    }
     lastCoreContact = millis();
+    configAtMs = lastCoreContact | 1;
+    if (beatSentMs) {
+      beatLastMs = configAtMs - beatSentMs;
+      if (beatLastMs > beatMaxMs) beatMaxMs = beatLastMs;
+      beatSentMs = 0;
+    }
     if (strcmp(nodeLabel, c.label) != 0) {  // the name you gave it on the master
       memcpy(nodeLabel, c.label, sizeof(nodeLabel));
       Out.printf("[node] the master calls this node \"%s\"\n", nodeLabel);
@@ -1379,6 +1505,25 @@ static void emitGpsInfo(uint16_t id, const GpsInfo& g, uint32_t age_ms) {
   }
   Out.println("]}");
 }
+// LOCATE / stealth from a dashboard (the V8's own screen or a CYD): the same as the web
+// page's IDENTIFY and SCREEN buttons, through the console command they use.
+static void handleLine(String line, uint32_t now);
+static void dashNodeCmd(const DashCommand& dc, uint32_t now) {
+  if (runRole != RUN_MASTER || !dc.id || dc.id > 0xFFFF) return;
+  char b[40];
+  static const char* const kSet[4] = {"auto", "on", "off", "stealth"};
+  const char* autoName = screenAutoName(dc.arg < SA_COUNT ? dc.arg : SA_NEVER);
+  if (dc.id == myId) {   // the master's own screen (the V8's SETTINGS > Screen)
+    if (dc.cmd == DC_NODE_SCREEN && dc.arg >= SS_ON && dc.arg <= SS_STEALTH) snprintf(b, sizeof(b), "myscreen %s", kSet[dc.arg]);
+    else if (dc.cmd == DC_NODE_AUTO) snprintf(b, sizeof(b), "myautooff %s", autoName);
+    else return;
+  } else if (dc.cmd == DC_IDENTIFY) snprintf(b, sizeof(b), "node %04X identify", (unsigned)dc.id);
+  else if (dc.cmd == DC_NODE_AUTO) snprintf(b, sizeof(b), "node %04X autooff %s", (unsigned)dc.id, autoName);
+  else snprintf(b, sizeof(b), "node %04X screen %s", (unsigned)dc.id, kSet[dc.arg & 3]);
+  Out.printf("[master] from a screen: %s\n", b);
+  handleLine(String(b), now);
+}
+
 // The screen each dashboard node has open (DC_VIEW), so its data rides along with the dashboard.
 struct DashViewState { uint8_t view; uint16_t offset; uint32_t id; };
 static DashViewState dashView[kMaxNodes];
@@ -1387,7 +1532,10 @@ static void fillNodeRow(DashNode& r, const NodeInfo& n, uint32_t now) {
   (void)now;
   r.id = n.id;
   r.hw = n.hw;
-  r.flags = (uint8_t)((n.online ? DN_ONLINE : 0) | (n.hb.cfg_version == n.cfg.cfg_version ? DN_ACK : 0));
+  r.flags = (uint8_t)((n.online ? DN_ONLINE : 0) | (n.hb.cfg_version == n.cfg.cfg_version ? DN_ACK : 0) |
+                      ((n.cfg.node_flags & NF_DISPLAY_OFF) ? DN_DARK : 0));
+  const uint8_t set = n.screen < 0 ? SS_FOLLOW : n.screen == 1 ? SS_ON : n.screen == 0 ? SS_OFF : SS_STEALTH;
+  r.scr = (uint8_t)(set | (n.screen_auto << 2));
   r.caps = n.caps;
   r.chans = channelCount(n.cfg.channel_mask);
   r.duty = n.cfg.ble_duty_pct;
@@ -1405,23 +1553,30 @@ static void fillNodeRow(DashNode& r, const NodeInfo& n, uint32_t now) {
   snprintf(r.label, sizeof(r.label), "%s", n.label);
 }
 
-static void sendView(int slot, uint32_t now) {
-  const NodeInfo& n = nodes.at(slot);
-  const DashViewState& v = dashView[slot];
-  uint8_t buf[kMaxPayload];
+// The open dashboard screen's data (MSG_DASH_VIEW payload). For a node's screen, or the
+// master's own (Marauder V8).
+static size_t buildView(const DashViewState& v, uint8_t* buf, size_t cap, uint32_t now) {
   size_t len = 0;
   if (v.view == DV_DEVICES) {
     DashDevices dv;
     buildDeviceView(*table, now, userCats, v.offset, dv);
-    len = encodeDashDevices(dv, buf, sizeof(buf));
+    len = encodeDashDevices(dv, buf, cap);
   } else if (v.view == DV_DETAIL) {
     DashDetail dd;
     buildDetail(*table, v.id, now, dd);
-    len = encodeDashDetail(dd, buf, sizeof(buf));
+    if (dd.found && askLast.state != AS_NONE && !memcmp(dd.addr, askLast.addr, 6)) {   // its ASK
+      dd.ask = askLast.state;
+      memcpy(dd.ask_maker, askLast.maker, sizeof(dd.ask_maker));
+      memcpy(dd.ask_model, askLast.model, sizeof(dd.ask_model));
+      memcpy(dd.ask_fw, askLast.fw, sizeof(dd.ask_fw));
+      dd.ask_batt = askLast.batt;
+      dd.ask_svcs = askLast.svcs;
+    }
+    len = encodeDashDetail(dd, buf, cap);
   } else if (v.view == DV_EVENTS) {
     DashEvents ev;
     dashAlerts.page(v.offset, now, ev);
-    len = encodeDashEvents(ev, buf, sizeof(buf));
+    len = encodeDashEvents(ev, buf, cap);
   } else if (v.view == DV_NODES) {
     // This master first, then every node it knows (online or not)
     DashNode all[kMaxNodes + 1];
@@ -1442,18 +1597,35 @@ static void sendView(int slot, uint32_t now) {
     me.reset = bootWhy;
     me.heap_kb = (uint16_t)(ESP.getFreeHeap() / 1024);
     me.up_s = now / 1000;
+    memcpy(me.label, myLabel, sizeof(me.label) < sizeof(myLabel) ? sizeof(me.label) : sizeof(myLabel));
+    me.label[sizeof(me.label) - 1] = 0;
     for (int i = 0; i < kMaxNodes && total < kMaxNodes + 1; ++i)
       if (nodes.at(i).used) fillNodeRow(all[total++], nodes.at(i), now);
     DashNodes dn;
     dn.total = total;
     dn.offset = (uint8_t)(v.offset < total ? v.offset : 0);
     for (uint8_t i = dn.offset; i < total && dn.n < kDashNodes; ++i) dn.nodes[dn.n++] = all[i];
-    len = encodeDashNodes(dn, buf, sizeof(buf));
+    len = encodeDashNodes(dn, buf, cap);
   }
+  return len;
+}
+static void sendView(int slot, uint32_t now) {
+  const NodeInfo& n = nodes.at(slot);
+  uint8_t buf[kMaxPayload];
+  const size_t len = buildView(dashView[slot], buf, sizeof(buf), now);
   if (len) espLink.send(n.mac, MSG_DASH_VIEW, myId, buf, len);
 }
 // Every detection-log record goes to the dashboard nodes too, for their SD cards.
+#ifdef SS_V8
+static void v8Report();
+static void v8Record(const LogRec& r);
+static inline void v8Lock();
+static inline void v8Unlock();
+#endif
 static void sendLogRecord(const LogRec& r) {
+#ifdef SS_V8
+  v8Record(r);   // the master's own card (written by the screen task)
+#endif
   uint8_t buf[80];
   const size_t len = encodeLogRec(r, buf, sizeof(buf));
   if (!len) return;
@@ -1508,9 +1680,11 @@ struct NodePrefs {
   uint8_t force_role; int8_t screen; char label[kMaxLabel + 1];
   uint8_t lora_mode; uint8_t lora_slot;   // added Nov 2026
   int8_t link_mode;                       // added Nov 2026
+  uint8_t screen_auto;                    // added Dec 2026 (2.2.1)
 };
 constexpr size_t kNodePrefsV1 = offsetof(NodePrefs, lora_mode);
 constexpr size_t kNodePrefsV2 = offsetof(NodePrefs, link_mode);
+constexpr size_t kNodePrefsV3 = offsetof(NodePrefs, screen_auto);
 static void nodePrefsKey(uint16_t id, char* key) { snprintf(key, 12, "nd_%04X", id); }
 static void loadNodePrefs(int slot) {
   NodeInfo& n = nodes.at(slot);
@@ -1520,7 +1694,7 @@ static void loadNodePrefs(int slot) {
   memset(&p, 0, sizeof(p));
   p.link_mode = -1;
   const size_t len = prefs.isKey(key) ? prefs.getBytesLength(key) : 0;
-  if ((len == sizeof(p) || len == kNodePrefsV1 || len == kNodePrefsV2) && prefs.getBytes(key, &p, len) == len) {
+  if ((len == sizeof(p) || len == kNodePrefsV1 || len == kNodePrefsV2 || len == kNodePrefsV3) && prefs.getBytes(key, &p, len) == len) {
     n.force_role = p.force_role;
     n.screen = p.screen;
     memcpy(n.label, p.label, sizeof(n.label));
@@ -1528,6 +1702,8 @@ static void loadNodePrefs(int slot) {
     n.lora_mode = p.lora_mode < LM_COUNT ? p.lora_mode : LM_AUTO;
     n.lora_slot = p.lora_slot;
     n.link_mode = p.link_mode >= -1 && p.link_mode <= 2 ? p.link_mode : -1;
+    n.screen_auto = p.screen_auto < SA_COUNT ? p.screen_auto : SA_NEVER;
+    if (n.screen < -1 || n.screen > 2) n.screen = -1;
   }
 }
 static void saveNodePrefs(int slot) {
@@ -1541,6 +1717,7 @@ static void saveNodePrefs(int slot) {
   p.lora_mode = n.lora_mode;
   p.lora_slot = n.lora_slot;
   p.link_mode = n.link_mode;
+  p.screen_auto = n.screen_auto;
   prefs.putBytes(key, &p, sizeof(p));
 }
 
@@ -1566,7 +1743,8 @@ static void reassign() {
   for (int i = 0; i < kMaxNodes; ++i)
     if (nodes.at(i).used) {
       const NodeInfo& n = nodes.at(i);
-      const bool on = n.screen < 0 ? nodeScreens : n.screen > 0;  // per-node setting wins
+      const bool on = n.screen < 0 ? nodeScreens : n.screen == 1;  // per-node setting wins (2 = stealth)
+      const bool stealth = n.screen == 2;
       // The link: the node's own LINK setting, or else the master's Long Range switch and speed
       // Before its first heartbeat we don't know yet: assume it can (every current board
       // can), so a node that only reaches us over LR gets its orders; a heartbeat saying
@@ -1574,8 +1752,10 @@ static void reassign() {
       const bool canLr = espLink.lrCapable() && (n.hb.uptime_s == 0 || (n.hb.link & HL_LR_CAPABLE));
       const bool lr = canLr && (n.link_mode < 0 ? linkLr : n.link_mode > 0);
       const bool fast = n.link_mode == 1 ? false : n.link_mode == 2 ? true : espLink.lrFast();
-      nodes.at(i).cfg.node_flags = (on ? 0 : NF_DISPLAY_OFF) | (lr ? NF_LONG_RANGE : 0) | (lr && fast ? NF_LR_FAST : 0) |
-                                   (g_probesOn ? NF_PROBES : 0);
+      nodes.at(i).cfg.node_flags = (on ? 0 : NF_DISPLAY_OFF) | (stealth ? NF_STEALTH : 0) | (lr ? NF_LONG_RANGE : 0) |
+                                   (lr && fast ? NF_LR_FAST : 0) | (g_probesOn ? NF_PROBES : 0);
+      nodes.at(i).cfg.screen_auto = n.screen_auto;
+      nodes.at(i).cfg.alert_wake = alertWake;
       nodes.at(i).cfg.lora_mode = n.lora_mode;
       nodes.at(i).cfg.lora_slot = n.lora_slot;
       espLink.setPeerLongRange(n.mac, lr, n.link_mode > 0 ? (int8_t)(fast ? 1 : 0) : (int8_t)-1);
@@ -1735,6 +1915,12 @@ static void masterHandlePacket(const RxPacket& p, uint32_t now) {
                    (userCats & catBit(dc.arg)) ? "on" : "off");
       } else if (dc.cmd == DC_DEPLOY && dc.arg <= DEPLOY_PORTABLE) {
         setDeployment(dc.arg);
+      } else if (dc.cmd == DC_IDENTIFY || dc.cmd == DC_NODE_SCREEN || dc.cmd == DC_NODE_AUTO) {
+        dashNodeCmd(dc, now);
+      } else if (dc.cmd == DC_RING && dc.id) {
+        handleLine(String("ring ") + String((unsigned long)dc.id), now);   // as from the web page
+      } else if (dc.cmd == DC_ASK && dc.id) {
+        handleLine(String("ask ") + String((unsigned long)dc.id), now);
       } else if (dc.cmd == DC_VIEW) {
         dashView[slot] = DashViewState{dc.arg, dc.offset, dc.id};
       }
@@ -1826,6 +2012,8 @@ static void emitStatus(uint32_t now) {
   Out.printf(",\"ascan\":%s", activeScan ? "true" : "false");
   Out.printf(",\"rst\":\"%s\",\"heap\":%lu,\"heapmin\":%lu,\"losses\":%u", resetWhyName(bootWhy),
              (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024), linkLosses);
+  if (quietChecks) Out.printf(",\"quiet\":[%lu,%lu]", (unsigned long)quietChecks, (unsigned long)quietSaves);   // node: quiet spells, saved
+  if (beatMaxMs) Out.printf(",\"beat_ms\":[%lu,%lu]", (unsigned long)beatLastMs, (unsigned long)beatMaxMs);   // node: master's answer time, last / most
   Out.printf(",\"heap_big\":%lu,\"psram\":%lu,\"psram_free\":%lu", (unsigned long)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned long)(psramTotal() / 1024), (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   Out.printf(",\"ble_blocks\":%lu", (unsigned long)bleBlocks);
@@ -1844,6 +2032,17 @@ static void emitStatus(uint32_t now) {
   Out.printf(",\"gps\":{\"st\":\"%s\",\"sats\":%u}", gpsStateName(gpsState(now)), gps.sats());
 #endif
   if (battPct != 255) Out.printf(",\"batt\":%u", battPct);
+#ifdef SS_V8
+  if (battPct != 255) Out.printf(",\"batt_mv\":%u,\"batt_rate\":%d", v8::batteryMv(), (int)v8::batteryRate());   // rate: x0.208 %/h
+#endif
+#ifdef SS_V8
+  cyd::describe(Out);   // screen and SD card
+  Out.printf(",\"v8\":{\"gauge\":\"%s\",\"mv\":%u", v8::gaugeName(), v8::batteryMv());
+#ifdef SS_GPS
+  Out.printf(",\"gps_baud\":%lu,\"gps_nmea\":%lu", (unsigned long)gpsBaud(), (unsigned long)gps.sentences());
+#endif
+  Out.print("}");
+#endif
 #ifdef SS_LORA
   {
     const lora::Stats ls = lora::stats();
@@ -1870,6 +2069,7 @@ static void emitStatus(uint32_t now) {
                portal::stationCount(), portal::viewerCount());
   }
   if (hasTable()) Out.printf(",\"deploy\":\"%s\",\"place\":%u", deploymentName(follow.deployment()), follow.place());
+  if (runRole != RUN_NODE && myLabel[0]) { Out.print(",\"label\":"); jsonStr(myLabel); }
   if (runRole == RUN_NODE) {
     if (runRole == RUN_NODE) { Out.print(",\"label\":"); jsonStr(nodeLabel); }
     Out.printf(",\"unpaired\":%s", unpaired ? "true" : "false");
@@ -1918,7 +2118,7 @@ static void emitStatus(uint32_t now) {
         if (n.loss.over(now, 3600000, n.frames, n.lost, pm, span))
           Out.printf(",\"l60\":%u,\"l60s\":%lu", pm, (unsigned long)(span / 1000));
       }
-      Out.printf(",\"force\":\"%s\",\"screen\":%d", roleName(n.force_role), n.screen);
+      Out.printf(",\"force\":\"%s\",\"screen\":%d,\"autooff\":\"%s\"", roleName(n.force_role), n.screen, screenAutoName(n.screen_auto));
       Out.printf(",\"lmd\":\"%s\"", n.link_mode == 0 ? "normal" : n.link_mode == 1 ? "lr250" : n.link_mode == 2 ? "lr500" : "auto");
       if (n.caps & CAP_LORA_915) Out.printf(",\"lmode\":\"%s\",\"lslot\":%u", loraModeName(n.lora_mode), n.lora_slot);
       Out.print(",\"label\":");
@@ -1926,12 +2126,23 @@ static void emitStatus(uint32_t now) {
       Out.print("}");
       first = false;
     }
-    Out.printf("],\"screens\":%s,\"lr\":{\"on\":%s,\"ok\":%s,\"rate\":%u}", nodeScreens ? "true" : "false", linkLr ? "true" : "false",
+    Out.printf("],\"wake\":\"%s\"", alertWake == AW_ALL ? "all" : alertWake == AW_NONE ? "none" : "critical");
+#ifdef SS_CYD
+    Out.printf(",\"myscr\":\"%s\",\"myauto\":\"%s\"", myScreen == SS_OFF ? "off" : myScreen == SS_STEALTH ? "stealth" : "on", screenAutoName(myAuto));
+#endif
+    Out.printf(",\"screens\":%s,\"lr\":{\"on\":%s,\"ok\":%s,\"rate\":%u}", nodeScreens ? "true" : "false", linkLr ? "true" : "false",
                espLink.lrCapable() ? "true" : "false", espLink.lrFast() ? 500u : 250u);
     masterPair.status(Out, now);
     Out.printf(",\"rx_dropped\":%lu,\"bad_auth\":%lu,\"bad_frames\":%lu,\"readmits\":%lu,\"loop_max\":%lu,\"slow\":%lu",
                (unsigned long)espLink.rxDropped(), (unsigned long)badAuth, (unsigned long)badFrames, (unsigned long)readmits,
                (unsigned long)loopMaxMs, (unsigned long)slowPasses);
+    Out.print(",\"slowby\":{");
+    for (uint8_t i = 0; i < LP_COUNT; ++i) Out.printf("%s\"%s\":%lu", i ? "," : "", kPhaseNames[i], (unsigned long)slowBy[i]);
+    Out.printf("},\"heaplow\":{\"kb\":%lu,\"ago\":%lu,\"in\":\"%s\"}", (unsigned long)heapLowKb,
+               (unsigned long)((millis() - heapLowAt) / 1000), heapLowPhase < LP_COUNT ? kPhaseNames[heapLowPhase] : "-");
+    if (allocFails)
+      Out.printf(",\"allocfail\":{\"n\":%lu,\"size\":%lu,\"caps\":%lu,\"fn\":\"%s\"}", (unsigned long)allocFails,
+                 (unsigned long)allocFailSize, (unsigned long)allocFailCaps, allocFailFn ? allocFailFn : "?");
     loopMaxMs = 0;
   }
   logger::status(Out, now);
@@ -1963,6 +2174,15 @@ static std::string readChr(NimBLEClient* c, uint16_t svc, uint16_t chr) {
   return std::string((const char*)v.data(), v.size());
 }
 
+// Bluetooth connect workers (RING, ASK): on a board with PSRAM (the V8) their stack goes
+// there, so a connection doesn't take 6 KB of the internal memory Wi-Fi and Bluetooth need.
+// Created and deleted "with caps" either way, so the same delete fits both.
+static bool startWorker(TaskFunction_t fn, const char* name) {
+  const UBaseType_t caps = (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > 64 * 1024)
+                               ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return xTaskCreateWithCaps(fn, name, 6144, nullptr, 1, nullptr, caps) == pdPASS;
+}
+
 static void queryTask(void*) {
   bleStop();
   delay(50);
@@ -1973,10 +2193,14 @@ static void queryTask(void*) {
   NimBLEClient* c = NimBLEDevice::createClient();
   c->setConnectTimeout(6000);
   const NimBLEAddress addr(std::string(queryMacStr), queryAddrType);
+  askNext = AskResult();
+  memcpy(askNext.addr, queryName.addr, 6);
   if (!c->connect(addr)) {
     j += ",\"ok\":false}";
+    askNext.state = AS_NO_ANSWER;
   } else {
     j += ",\"ok\":true";
+    askNext.state = AS_ANSWERED;
     const std::string name = readChr(c, 0x1800, 0x2A00);
     if (!name.empty()) {
       jsonAppend(j, "name", name);
@@ -1994,11 +2218,16 @@ static void queryTask(void*) {
     if (!fw.empty()) jsonAppend(j, "fw", fw);
     if (!hw.empty()) jsonAppend(j, "hw", hw);
     if (!sw.empty()) jsonAppend(j, "sw", sw);
+    askCopy(askNext.maker, sizeof(askNext.maker), mk);
+    askCopy(askNext.model, sizeof(askNext.model), model);
+    askCopy(askNext.fw, sizeof(askNext.fw), fw.empty() ? sw : fw);
     const std::string batt = readChr(c, 0x180F, 0x2A19);
     if (batt.size() >= 1) j += ",\"battery\":" + String((uint8_t)batt[0]);
+    if (batt.size() >= 1 && (uint8_t)batt[0] <= 100) askNext.batt = (uint8_t)batt[0];
     j += ",\"services\":[";
     bool first = true;
     for (NimBLERemoteService* s : c->getServices(true)) {
+      if (askNext.svcs < 255) ++askNext.svcs;
       j += first ? "\"" : ",\"";
       j += s->getUUID().toString().c_str();
       j += '"';
@@ -2012,7 +2241,73 @@ static void queryTask(void*) {
   queryBusy = false;
   queryDone = true;
   applyBleDuty();  // resume scanning
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);   // made by startWorker
+}
+
+// RING. AirTags: Apple's own sound service, one byte (0xAF, as AirGuard sends). Other Find My
+// accessories and trackers following the Apple / Google standard (IETF DULT): the non-owner
+// service, Sound_Start (opcode 0x0300, least significant byte first), answered by an
+// indication: Command_Response 0x0302 + the opcode + a status (0 = playing; Invalid_command
+// when it's near its owner). Both only work on a tracker separated from its owner.
+static volatile int ringStatus = -1;   // the DULT Command_Response status, from the indication
+static void ringTask(void*) {
+  bleStop();
+  delay(50);
+  ringEv = Event();
+  ringEv.type = EV_RING;
+  memcpy(ringEv.src, ringMac, 6);
+  ringEv.channel = RING_NO_CONNECT;
+  ringEv.count = RK_NONE;
+  char mac[18];
+  formatMac(ringMac, mac);
+  NimBLEClient* c = NimBLEDevice::createClient();
+  c->setConnectTimeout(6000);
+  const NimBLEAddress addr(std::string(mac), ringAddrType);
+  if (c->connect(addr)) {
+    NimBLERemoteService* apple = c->getService(NimBLEUUID("7DFC9000-7D1C-4951-86AA-8D9728F8D66C"));
+    NimBLERemoteService* dult = apple ? nullptr : c->getService(NimBLEUUID("15190001-12F4-C226-88ED-2AC5579F2A85"));
+    if (apple) {
+      ringEv.count = RK_AIRTAG;
+      NimBLERemoteCharacteristic* ch = apple->getCharacteristic(NimBLEUUID("7DFC9001-7D1C-4951-86AA-8D9728F8D66C"));
+      const uint8_t play = 0xAF;
+      // With a response: a tag near its owner refuses the write
+      ringEv.channel = ch && ch->writeValue(&play, 1, true) ? RING_RINGING : RING_REFUSED;
+    } else if (dult) {
+      ringEv.count = RK_DULT;
+      NimBLERemoteCharacteristic* ch = dult->getCharacteristic(NimBLEUUID("8E0C0001-1D68-FB92-BF61-48377421680E"));
+      ringEv.channel = RING_REFUSED;
+      if (ch) {
+        ringStatus = -1;
+        if (ch->canIndicate() || ch->canNotify())
+          ch->subscribe(!ch->canIndicate(), [](NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
+            // Command_Response: 0x0302, then the command's opcode, then the status (all LSB first)
+            if (n >= 6 && d[0] == 0x02 && d[1] == 0x03 && d[2] == 0x00 && d[3] == 0x03) ringStatus = d[4] | (d[5] << 8);
+          });
+        const uint8_t start[2] = {0x00, 0x03};   // Sound_Start 0x0300
+        if (ch->writeValue(start, 2, true)) {
+          for (int i = 0; i < 30 && ringStatus < 0; ++i) delay(100);   // up to 3 s for its answer
+          ringEv.channel = ringStatus < 0 ? RING_SENT : ringStatus == 0 ? RING_RINGING : RING_REFUSED;
+        }
+      }
+    } else {
+      ringEv.channel = RING_NOT_TRACKER;
+    }
+    c->disconnect();
+  }
+  NimBLEDevice::deleteClient(c);
+  queryBusy = false;
+  ringDone = true;
+  applyBleDuty();  // resume scanning
+  vTaskDeleteWithCaps(nullptr);   // made by startWorker
+}
+// Start a RING here; false if this board is already connecting to something
+static bool startRing(const uint8_t mac[6], bool random) {
+  if (queryBusy) return false;
+  memcpy(ringMac, mac, 6);
+  ringAddrType = random ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+  queryBusy = true;
+  if (!startWorker(ringTask, "ring")) { queryBusy = false; return false; }
+  return true;
 }
 
 static bool parseMac(const String& m, uint8_t mac[6]) {
@@ -2286,6 +2581,27 @@ static void handleLine(String line, uint32_t now) {
     }
     Out.printf("{\"t\":\"ack\",\"cmd\":\"linkch\",\"ok\":true,\"ch\":%u,\"auto\":%s,\"moving\":%u}\n", homeChannel,
                lchAuto ? "true" : "false", moveTo);
+  } else if (runRole != RUN_NODE && (line == "label" || line.startsWith("label "))) {
+    // The master's (or a standalone board's) own name; "label -" clears it
+    String l = line.length() > 6 ? line.substring(6) : String("");
+    l.trim();
+    if (l == "-") l = "";
+    if (l.length() > kMaxLabel) l = l.substring(0, kMaxLabel);
+    memset(myLabel, 0, sizeof(myLabel));
+    memcpy(myLabel, l.c_str(), l.length());
+    prefs.putString("mylabel", myLabel);
+    Out.printf("[%s] name: %s\n", runRoleName(runRole), myLabel[0] ? myLabel : "(none)");
+#ifdef SS_V8
+  } else if (line == "v8") {
+    v8Report();
+  } else if (line.startsWith("cyd ") || line == "sd" || line.startsWith("sd ")) {
+    v8Lock();   // the screen task owns the screen and the card
+    if (!cyd::handleCommand(line)) cydsd::handleCommand(line);
+    v8Unlock();
+#endif
+  } else if (line == "identify") {   // flash this board's LED / screen for 10 s, as the master's IDENTIFY does
+    identifyUntil = millis() + 10000;
+    Out.println("[node] identifying for 10 s");
   } else if (line == "status") {
     const bool j = g_jsonOn;
     g_jsonOn = true;
@@ -2294,7 +2610,10 @@ static void handleLine(String line, uint32_t now) {
   } else if (hasTable() && line == "cats all") { setCats(kAllCategoriesMask);
   } else if (hasTable() && line == "cats surv") { setCats(kSurveillanceMask);
   } else if (hasTable() && line.startsWith("cats ")) { setCats((CatMask)strtoul(line.c_str() + 5, nullptr, 16));
-  } else if (hasTable() && line == "devices") { dumpDevices(*table, now);
+  } else if (hasTable() && (line == "devices" || line.startsWith("devices "))) {
+    // devices [seconds | all]: what the master has, heard in the last minute by default
+    const String a = line.length() > 8 ? line.substring(8) : String("");
+    dumpDevices(*table, now, a == "all" ? 0 : a.length() ? (uint32_t)a.toInt() * 1000 : 60000);
   } else if (hasTable() && line.startsWith("aps ")) { emitAccessPointGroup(*table, strtoul(line.c_str() + 4, nullptr, 10), now);
   } else if (hasTable() && line.startsWith("info ")) { emitDeviceInfo(*table, strtoul(line.c_str() + 5, nullptr, 10), now);
   } else if (runRole == RUN_MASTER && (line == "mode split" || line == "mode mirror")) {
@@ -2314,19 +2633,78 @@ static void handleLine(String line, uint32_t now) {
     scan->setActiveScan(activeScan);
     applyBleDuty();
     Out.printf("[%s] BLE scan %s\n", runRoleName(runRole), activeScan ? "active (asks devices for details)" : "passive (listen only)");
+  } else if (hasTable() && line.startsWith("ring ")) {
+    // ring <device id>: make a tracker play its sound. The master asks the board that hears it
+    // best (one that does BLE: not a CYD or Classic DevKit), or does it itself.
+    const uint32_t id = strtoul(line.c_str() + 5, nullptr, 10);
+    Device* d = table->byId(id);
+    if (!d || d->radio != 2) { Out.println("{\"t\":\"ring\",\"ok\":false,\"why\":\"not a Bluetooth LE device on the list\"}"); return; }
+    const bool random = d->flags & SF_RANDOM_ADDR;
+    int via = kLocalSlot;
+    if (runRole == RUN_MASTER) {
+      int8_t bestR = -127;
+      via = -1;
+      for (int i = 0; i < kMaxNodes; ++i) {
+        if (d->node_rssi[i] == -127 || !d->node_ms[i] || now - d->node_ms[i] > 60000) continue;
+        if (i != kLocalSlot) {
+          const auto& n = nodes.at(i);
+          if (!n.used || !n.online || n.hw == HW_CYD || n.hw == HW_ESP32_DEVKIT || n.hw == HW_SBC) continue;
+        }
+        if (via < 0 || d->node_rssi[i] > bestR) { via = i; bestR = d->node_rssi[i]; }
+      }
+      if (via < 0) via = kLocalSlot;
+    }
+    char mac[18];
+    formatMac(d->addr, mac);
+    if (via == kLocalSlot || runRole != RUN_MASTER) {
+      Out.printf("{\"t\":\"ring\",\"ok\":true,\"i\":%lu,\"m\":\"%s\",\"via\":\"this board\"}\n", (unsigned long)id, mac);
+      if (!startRing(d->addr, random)) {
+        Event ev;
+        ev.type = EV_RING;
+        memcpy(ev.src, d->addr, 6);
+        ev.channel = RING_BUSY;
+        emitEvent(ev, runRole == RUN_MASTER ? kLocalSlot : -1);
+      }
+    } else {
+      NodeCommand c;
+      c.cmd = NC_RING;
+      c.arg = random ? 1 : 0;
+      c.len = 6;
+      memcpy(c.text, d->addr, 6);
+      queueCommand(via, c);
+      Out.printf("{\"t\":\"ring\",\"ok\":true,\"i\":%lu,\"m\":\"%s\",\"via\":\"%04X\"}\n", (unsigned long)id, mac, nodes.at(via).id);
+    }
+  } else if (hasTable() && line.startsWith("ask ")) {
+    // ask <device id>: the screens' ASK. The master connects with its own Bluetooth.
+    Device* d = table->byId(strtoul(line.c_str() + 4, nullptr, 10));
+    if (!d || d->radio != 2) { Out.println("{\"t\":\"query\",\"ok\":false,\"why\":\"not a Bluetooth LE device on the list\"}"); return; }
+    char mac[18];
+    formatMac(d->addr, mac);
+    handleLine(String("query ") + mac + ((d->flags & SF_RANDOM_ADDR) ? " r" : " p"), now);
   } else if (line.startsWith("query ")) {
     // "query AA:BB:CC:DD:EE:FF r|p"
     uint8_t mac[6];
     String rest = line.substring(6);
     rest.trim();
-    if (queryBusy) { Out.println("{\"t\":\"query\",\"ok\":false,\"busy\":true}"); return; }
     if (rest.length() < 17 || !parseMac(rest.substring(0, 17), mac)) return;
+    if (queryBusy) {   // RING or another ASK is connecting: say so (the screens show BUSY)
+      Out.println("{\"t\":\"query\",\"ok\":false,\"busy\":true}");
+      if (memcmp(askLast.addr, mac, 6) || askLast.state != AS_ASKING) {
+        askLast = AskResult();
+        memcpy(askLast.addr, mac, 6);
+        askLast.state = AS_BUSY;
+      }
+      return;
+    }
     formatMac(mac, queryMacStr);
     queryAddrType = rest.endsWith(" p") ? BLE_ADDR_PUBLIC : BLE_ADDR_RANDOM;
     memcpy(queryName.addr, mac, 6);
     queryName.kind = KIND_BLE_ADV;
     queryBusy = true;
-    if (xTaskCreate(queryTask, "query", 6144, nullptr, 1, nullptr) != pdPASS) queryBusy = false;
+    askLast = AskResult();
+    memcpy(askLast.addr, mac, 6);
+    askLast.state = AS_ASKING;
+    if (!startWorker(queryTask, "query")) { queryBusy = false; askLast.state = AS_BUSY; }
   } else if (line == "pair" || line.startsWith("pair ")) {
     // node: "pair" = forget the cluster and wait to be paired again
     // master: "pair start|stop", "pair accept|ignore|blink <mac>"
@@ -2385,7 +2763,12 @@ static void handleLine(String line, uint32_t now) {
       needAssign = true;
     } else if (cmd.startsWith("screen ")) {
       const String v = cmd.substring(7);
-      n.screen = v == "on" ? 1 : v == "off" ? 0 : -1;
+      n.screen = v == "on" ? 1 : v == "off" ? 0 : v == "stealth" ? 2 : -1;
+      saveNodePrefs(slot);
+      needAssign = true;
+    } else if (cmd.startsWith("autooff ")) {
+      // autooff never | 30s | 1m | 5m | 15m: its screen turns off after so long untouched
+      n.screen_auto = parseScreenAuto(cmd.substring(8));
       saveNodePrefs(slot);
       needAssign = true;
     } else if (cmd.startsWith("link ")) {
@@ -2414,6 +2797,7 @@ static void handleLine(String line, uint32_t now) {
     } else if (cmd == "identify") {
       c.cmd = NC_IDENTIFY; c.arg = 10;
       queueCommand(slot, c);
+      Out.printf("[master] node %04X identify: sent, and again with each check-in for 16 s\n", n.id);
     } else if (cmd == "reboot") {
       c.cmd = NC_REBOOT;
       queueCommand(slot, c);
@@ -2502,6 +2886,21 @@ static void handleLine(String line, uint32_t now) {
       Out.println("{\"t\":\"ack\",\"cmd\":\"lora\"}");
     }
 #endif
+  } else if (runRole == RUN_MASTER && line.startsWith("wake alerts ")) {
+    // wake alerts all | critical | none: which alerts turn sleeping screens on (the whole cluster)
+    const String v = line.substring(12);
+    alertWake = v == "all" ? AW_ALL : v == "none" ? AW_NONE : AW_CRITICAL;
+    prefs.putUChar("awake", alertWake);
+    needAssign = true;
+    Out.printf("[master] alerts wake screens: %s\n", alertWake == AW_ALL ? "all" : alertWake == AW_NONE ? "none" : "critical only");
+#ifdef SS_CYD
+  } else if (runRole != RUN_NODE && (line == "myscreen on" || line == "myscreen off" || line == "myscreen stealth")) {
+    myScreen = line == "myscreen on" ? SS_ON : line == "myscreen off" ? SS_OFF : SS_STEALTH;
+    prefs.putUChar("myscr", myScreen);
+  } else if (runRole != RUN_NODE && line.startsWith("myautooff ")) {
+    myAuto = parseScreenAuto(line.substring(10));
+    prefs.putUChar("myauto", myAuto);
+#endif
   } else if (runRole == RUN_MASTER && (line == "screens on" || line == "screens off")) {
     nodeScreens = line == "screens on";
     prefs.putBool("nodescr", nodeScreens);
@@ -2543,22 +2942,175 @@ static void handleSerial(uint32_t now) {
 
 static void startPromisc();
 
+#ifdef SS_V8
+// ---------------------------------------------------------------------------
+// Marauder V8: the CYD's dashboard on the master's own screen. The same summary and
+// screen data a CYD node gets over the radio, built and handed over directly once a
+// second (and right after a tap); taps go where a CYD's MSG_DASH_CMD would.
+//
+// The screen and the SD card (one SPI bus) run in a task of their own: a full redraw
+// takes a few hundred ms, and on the master's loop that stalled the cluster (2.2.0:
+// 1 s passes) and made the touch screen lag. The loop hands data over under v8Mux,
+// never waiting for it: if the screen is mid-draw, the data goes next pass.
+static SemaphoreHandle_t v8Mux = nullptr;
+static DashViewState v8View{DV_NONE, 0, 0};
+static uint32_t v8DashAt = 0;
+static cyd::NodeState v8St;                       // the latest state, for the screen task
+static cyd::PairCand v8Cands[pairing::MasterPair::kMax];
+static QueueHandle_t v8Recs = nullptr;            // log records waiting for the card
+static uint32_t v8RecLost = 0;
+static inline bool v8Try() { return v8Mux && xSemaphoreTake(v8Mux, 0) == pdTRUE; }
+static inline void v8Lock() { if (v8Mux) xSemaphoreTake(v8Mux, portMAX_DELAY); }
+static inline void v8Unlock() { if (v8Mux) xSemaphoreGive(v8Mux); }
+
+static void v8ScreenTask(void*) {
+  for (;;) {
+    v8Lock();
+    const uint32_t now = millis();
+    LogRec r;
+    while (xQueueReceive(v8Recs, &r, 0) == pdTRUE) cydsd::onRecord(r);
+    cydsd::loop(now);
+    cyd::loop(v8St, now);
+    v8Unlock();
+    vTaskDelay(pdMS_TO_TICKS(8));
+  }
+}
+// Called from the logger's sink (the loop): queue for the card, never block
+static void v8Record(const LogRec& r) {
+  if (!v8Mux) { cydsd::onRecord(r); return; }
+  if (xQueueSend(v8Recs, &r, 0) != pdTRUE) ++v8RecLost;
+}
+
+static void v8Dash(uint32_t now) {
+  if (!table || runRole != RUN_MASTER) return;
+  Dash d;
+  buildDash(*table, now, userCats, d);
+  d.deploy = follow.deployment();
+  d.nodes_online = nodes.onlineCount();
+  for (int i = 0; i < kMaxNodes; ++i) if (nodes.at(i).used) ++d.nodes_total;
+  dashAlerts.fill(d.alert, now);
+  cyd::onDash(d, now);
+  if (v8View.view != DV_NONE) {
+    uint8_t buf[kMaxPayload];
+    const size_t len = buildView(v8View, buf, sizeof(buf), now);
+    if (len) cyd::onView(buf, len, now);
+  }
+}
+static void v8Screen(uint32_t now) {
+  if (!v8Try()) return;   // the screen is drawing: hand over next pass
+  DashCommand dc;
+  bool tapped = false;
+  while (cyd::takeCommand(dc)) {
+    tapped = true;
+    if (dc.cmd == DC_TOGGLE_CAT && dc.arg > 0 && dc.arg < CAT_COUNT) {
+      setCats(userCats ^ catBit(dc.arg));
+      Out.printf("[master] screen turned %s %s\n", categoryLabel(dc.arg), (userCats & catBit(dc.arg)) ? "on" : "off");
+    } else if (dc.cmd == DC_DEPLOY && dc.arg <= DEPLOY_PORTABLE) {
+      setDeployment(dc.arg);
+    } else if (dc.cmd == DC_IDENTIFY || dc.cmd == DC_NODE_SCREEN || dc.cmd == DC_NODE_AUTO) {
+      dashNodeCmd(dc, now);
+    } else if (dc.cmd == DC_RING && dc.id) {
+      handleLine(String("ring ") + String((unsigned long)dc.id), now);   // as from the web page
+    } else if (dc.cmd == DC_ASK && dc.id) {
+      handleLine(String("ask ") + String((unsigned long)dc.id), now);
+    } else if (dc.cmd == DC_VIEW) {
+      v8View = DashViewState{dc.arg, dc.offset, dc.id};
+    }
+  }
+  cyd::PairAction pa;
+  while (cyd::takePairAction(pa)) {
+    if (runRole != RUN_MASTER) continue;
+    if (pa.kind == cyd::PA_OPEN) masterPair.start(now);
+    else if (pa.kind == cyd::PA_CLOSE) { masterPair.stop(); Out.println("[pair] pairing closed (screen)"); }
+    else if (pa.kind == cyd::PA_ACCEPT) { if (!masterPair.accept(pa.mac, now)) Out.println("[pair] not ready: bring it closer"); }
+    else if (pa.kind == cyd::PA_IGNORE) masterPair.ignore(pa.mac);
+  }
+  if (tapped || now - v8DashAt >= 1000) { v8DashAt = now; v8Dash(now); }
+  cyd::NodeState& st = v8St;
+  st.my_id = myId;
+  st.paired = true;                 // the master is its own "master"
+  st.master_id = myId;
+  st.link_rssi = 0;
+  st.configured = true;
+  st.wifi_frames = wifiFrames;
+  st.wifi_channels = (uint8_t)channelCount(cfg.channel_mask);
+  st.label = myLabel[0] ? myLabel : "";
+  st.identify = false;
+  st.screen_off = myScreen == SS_OFF;      // SETTINGS > Screen, or the master's card in the web page
+  st.stealth = myScreen == SS_STEALTH;
+  st.screen_auto = myAuto;
+  st.alert_wake = alertWake;
+  st.gps = gpsState(now);
+#ifdef SS_GPS
+  st.gps_sats = gps.sats();
+#endif
+  st.sd = cydsd::state();
+  st.sd_saved = cydsd::saved();
+  pairing::MasterPair::View pv[pairing::MasterPair::kMax];
+  const size_t np = runRole == RUN_MASTER ? masterPair.list(pv, pairing::MasterPair::kMax) : 0;
+  for (size_t i = 0; i < np; ++i) {
+    memcpy(v8Cands[i].mac, pv[i].mac, 6);
+    v8Cands[i].id = pv[i].id;
+    v8Cands[i].hw = pv[i].hw;
+    v8Cands[i].rssi = pv[i].rssi;
+    v8Cands[i].state = pv[i].state;
+    v8Cands[i].code = pv[i].code;
+  }
+  st.cands = v8Cands;
+  st.n_cands = (uint8_t)np;
+  st.pair_open = runRole == RUN_MASTER && masterPair.active(now);
+  st.pair_left_s = (uint16_t)masterPair.secondsLeft(now);
+  if (!v8Mux) { cydsd::loop(now); cyd::loop(st, now); }   // no task (it didn't start): draw here
+  v8Unlock();
+}
+static void v8Report() {
+  v8::report(Out);
+  Out.printf("[v8] PSRAM %lu KB (%s); SD card %s", (unsigned long)(psramTotal() / 1024),
+             psramTotal() ? "full logging possible" : "NOT FOUND: this board can't do full logging",
+             sdStateName(cydsd::state()));
+  if (cydsd::cardMB()) Out.printf(", %lu MB", (unsigned long)cydsd::cardMB());
+#ifdef SS_GPS
+  Out.printf("; GPS %s at %lu baud (%lu sentences, %u satellites)", gps.sentences() ? "talking" : "silent",
+             (unsigned long)gpsBaud(), (unsigned long)gps.sentences(), gps.sats());
+#endif
+  Out.println();
+  Out.printf("[v8] screen task %s; card records dropped %lu\n", v8Mux ? "running" : "off (main loop)", (unsigned long)v8RecLost);
+}
+#endif
+
 void setup() {
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxBufferSize(8192);  // a whole status burst fits while the page is reading
 #endif
-  Serial.begin(115200);
+#ifndef SS_SERIAL_BAUD
+#define SS_SERIAL_BAUD 115200
+#endif
+#if defined(SS_V8)
+  Serial.setTxBufferSize(8192);    // UART: without a buffer every print waits for the wire
+                                   // (8 KB: 16 KB of internal memory left Wi-Fi too little in bursts)
+#endif
+  Serial.begin(SS_SERIAL_BAUD);   // V8: 921600 (its CP2102N; 115200 held the master's loop up printing)
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(5);      // never sit and wait on USB (see OutTee::write)
 #endif
   usbWatchBegin();
+  heap_caps_register_failed_alloc_callback(onAllocFail);
+  // With PSRAM (the V8), ordinary allocations from 512 bytes go there (the core's default is
+  // 4 KB), so internal memory stays for Wi-Fi, ESP-NOW and Bluetooth, which ask for it by name.
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM)) heap_caps_malloc_extmem_enable(512);
   delay(200);
   bootWhy = readResetWhy();
   if (bootWhy != RW_NO_MASTER || rtcNoMasterRuns > 100) rtcNoMasterRuns = 0;
   prefs.begin("skysentinel", false);
+#ifdef SS_V8
+  cyd::begin(&prefs);   // the splash shows the steps below
+  v8::begin();
+#elif !defined(SS_STATUS_LED)
   pinMode(pairing::bootPin(), INPUT_PULLUP);
+#endif
   const uint8_t defaultRole = SS_HW_TYPE == HW_MARAUDER_V8 ? RUN_MASTER
-                              : (SS_HW_TYPE == HW_HELTEC_TRACKER || SS_HW_TYPE == HW_TEMBED_CC1101) ? RUN_NODE : RUN_STANDALONE;
+                              : (SS_HW_TYPE == HW_HELTEC_TRACKER || SS_HW_TYPE == HW_TEMBED_CC1101 || SS_HW_TYPE == HW_STAMP_C5) ? RUN_NODE
+                                                                                                           : RUN_STANDALONE;
   runRole = (RunRole)(prefs.isKey("role") ? prefs.getUChar("role", defaultRole) : defaultRole);
   if (runRole > RUN_NODE) runRole = RUN_STANDALONE;
   setupDone = prefs.isKey("setup") && prefs.getBool("setup", false);
@@ -2574,6 +3126,10 @@ void setup() {
     Serial.println("[pair] made a new cluster key; pair nodes with ADD NODE");
   }
   unpaired = runRole == RUN_NODE && !clusterKey.length();
+  if (prefs.isKey("mylabel")) {
+    const String l = prefs.getString("mylabel", "");
+    memcpy(myLabel, l.c_str(), l.length() < kMaxLabel ? l.length() : kMaxLabel);
+  }
   corePinned = prefs.isKey("core") && prefs.getBytes("core", pinnedCore, 6) == 6;
   // Saved as 32 bits ("catm") since 2.1.6; "cats" (16 bits) before that.
   userCats = prefs.isKey("catm")   ? (CatMask)prefs.getULong("catm", kDefaultCategoriesMask)
@@ -2591,6 +3147,12 @@ void setup() {
   localScan = prefs.isKey("local") ? prefs.getBool("local", true) : true;
   activeScan = prefs.isKey("ascan") && prefs.getBool("ascan", false);
   nodeScreens = prefs.isKey("nodescr") ? prefs.getBool("nodescr", true) : true;
+  alertWake = prefs.getUChar("awake", AW_CRITICAL);
+  if (alertWake > AW_NONE) alertWake = AW_CRITICAL;
+  myScreen = prefs.getUChar("myscr", SS_ON);
+  if (myScreen < SS_ON || myScreen > SS_STEALTH) myScreen = SS_ON;
+  myAuto = prefs.getUChar("myauto", SA_NEVER);
+  if (myAuto >= SA_COUNT) myAuto = SA_NEVER;
   linkLr = prefs.getBool("linklr", false);
   espLink.setLrFast(prefs.getBool("lrfast", true));   // 500 kbit/s unless chosen otherwise (see README, Long Range)
   lrRemembered = prefs.getBool("lrlink", false);      // node: last told to use LR (calls in both modes)
@@ -2702,6 +3264,33 @@ void setup() {
 #endif
 #ifdef SS_GPS
   gpsBegin();
+#endif
+#ifdef SS_V8
+  {
+    cyd::bootStep("Radios", "Wi-Fi 2.4/5 + BLE", 1);
+    char b[28];
+    snprintf(b, sizeof(b), psramTotal() ? "%lu KB PSRAM" : "no PSRAM", (unsigned long)(psramTotal() / 1024));
+    cyd::bootStep("Memory", b, psramTotal() ? 1 : 0);
+    cydsd::begin();
+    const uint8_t sd = cydsd::state();
+    if (sd == SD_LOGGING) snprintf(b, sizeof(b), "logging, %lu MB", (unsigned long)cydsd::cardMB());
+    else snprintf(b, sizeof(b), "%s", sdStateName(sd));
+    cyd::bootStep("SD card", b, sd == SD_LOGGING ? 1 : 0);
+    battPct = v8::batteryPercent();
+    if (battPct <= 100) snprintf(b, sizeof(b), "%u%%", battPct);
+    else snprintf(b, sizeof(b), "%s", battPct == 254 ? "on USB" : strcmp(v8::gaugeName(), "none") ? "no cell" : "no gauge found");
+    cyd::bootStep("Battery", b, battPct <= 100 ? (battPct >= 20 ? 1 : 0) : 2);
+    cyd::setBattery(battPct);
+    cyd::bootStep("Role", runRoleName(runRole), runRole == RUN_MASTER ? 1 : 0);
+    v8Report();
+    v8Mux = xSemaphoreCreateMutex();
+    v8Recs = xQueueCreateWithCaps(32, sizeof(LogRec), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   // PSRAM: keep internal free
+    if (!v8Recs) v8Recs = xQueueCreate(32, sizeof(LogRec));
+    if (!v8Mux || !v8Recs || xTaskCreate(v8ScreenTask, "screen", 8192, nullptr, 1, nullptr) != pdPASS) {
+      if (v8Mux) { vSemaphoreDelete(v8Mux); v8Mux = nullptr; }
+      Out.println("[v8] screen task didn't start: drawing from the main loop");
+    }
+  }
 #endif
 #ifdef SS_SUBGHZ
   {
@@ -2987,20 +3576,32 @@ static void talkToMaster(void (*send)(), uint32_t listen_ms = kListenWindowMs) {
   }
   const uint32_t t0 = millis();
   RxPacket p;
+  configAtMs = 0;
   while (millis() - t0 < listen_ms) {
     while (espLink.poll(p)) nodeHandlePacket(p);
+    // The master's answer is in (the frames it sends with it follow within a few ms)
+    if (paired && configAtMs && millis() - configAtMs >= 40) break;
     delay(2);
   }
   // Still looking for the master: keep Bluetooth off, so a late WELCOME isn't missed
   if (scanning) { bleHeld = !paired; if (paired) applyBleDuty(); }
 }
 
+// Is a heartbeat due? With 300 ms of slack: the report cycle (every 5 s) and the heartbeat
+// (every 5 s) drift, and a cycle a few ms early skipped the heartbeat to the next one, so it
+// went out every 10 s and a node looked "quiet" (8 s with no CONFIG) about every 13 s.
+static constexpr uint32_t kBeatSlackMs = 300;
+static bool beatDue(uint32_t now) {
+  const bool quiet = paired && cfg.cfg_version && (int32_t)(now - lastCoreContact) > (int32_t)kQuietCheckMs;
+  const uint32_t every = !cfg.cfg_version ? kUnconfiguredBeatMs : quiet ? kQuietBeatMs : kHeartbeatEveryMs;
+  return now - lastHeartbeat + kBeatSlackMs >= every;
+}
+
 static void flushAndBeat() {
   const uint32_t now = millis();
   // Until the master's CONFIG arrives, check in every second (each heartbeat gets a
   // CONFIG back), then every 5 s. Heartbeat first, so a busy batch can't crowd it out.
-  const uint32_t every = cfg.cfg_version ? kHeartbeatEveryMs : kUnconfiguredBeatMs;
-  if (now - lastHeartbeat >= every) { lastHeartbeat = now; sendHeartbeat(); }
+  if (beatDue(now)) { lastHeartbeat = now; sendHeartbeat(); }
   flushReports(now);
 }
 
@@ -3046,6 +3647,7 @@ static void loopNode(uint32_t now) {
   // Signed: a packet handled during this pass can set lastCoreContact a little after `now`.
   if (paired && (int32_t)(now - lastCoreContact) > (int32_t)kCoreLostMs) {
     ++linkLosses;
+    quietNow = false;   // the check-ins didn't reach it
     lostSince = now;
     uint8_t realCh = 0;
     wifi_second_chan_t sc;
@@ -3120,11 +3722,18 @@ static void loopNode(uint32_t now) {
     }
   }
   zb::poll(&zbSink, rssiFloor);
-  if (now - lastReport >= cfg.report_ms || (batch.full() && now - lastReport >= kMinReportGapMs)) {
+  // Quiet master: check in every second (with a longer listen) until it answers
+  const bool quiet = paired && cfg.cfg_version && (int32_t)(now - lastCoreContact) > (int32_t)kQuietCheckMs;
+  if (quiet && !quietNow) {
+    quietNow = true;
+    ++quietChecks;
+    // (counted, not logged: the status's "quiet" shows how often)
+  }
+  if (now - lastReport >= cfg.report_ms || (batch.full() && now - lastReport >= kMinReportGapMs) ||
+      (quiet && now - lastReport >= kQuietBeatMs)) {
     zbEnd();   // the radio back to Wi-Fi alone while talking to the master
     goHome();
-    const uint32_t every = cfg.cfg_version ? kHeartbeatEveryMs : kUnconfiguredBeatMs;
-    talkToMaster(&flushAndBeat, now - lastHeartbeat >= every ? kBeatListenMs : kListenWindowMs);
+    talkToMaster(&flushAndBeat, beatDue(now) ? (quiet ? kQuietListenMs : kBeatListenMs) : kListenWindowMs);
     lastReport = now;
     lastHop = millis();
     return;
@@ -3214,6 +3823,27 @@ static void loopTable(uint32_t now) {
 
 
 
+#if defined(SS_HAS_DISPLAY) && !defined(SS_DISPLAY_TEMBED)
+// Heltec as a node: the master's screen rules. OFF / STEALTH: dark, a short press of BOOT
+// (PRG) wakes it for a while (its auto-off, or 30 s). Auto-off: dark after so long with no
+// press. Standalone or master, its own "screen on|off" decides as before.
+static uint32_t scrPoke = 0, scrAwakeUntil = 0;
+static void heltecPoke(uint32_t now) {
+  scrPoke = now;
+  const uint32_t a = screenAutoMs(cfg.screen_auto);
+  scrAwakeUntil = now + (a ? a : 30000);
+}
+static void heltecScreen(uint32_t now) {
+  if (runRole != RUN_NODE || !cfg.cfg_version) return;
+  const bool forced = cfg.node_flags & (NF_DISPLAY_OFF | NF_STEALTH);
+  const uint32_t autoMs = screenAutoMs(cfg.screen_auto);
+  bool on = true;
+  if (forced) on = (int32_t)(scrAwakeUntil - now) > 0;
+  else if (autoMs) on = now - scrPoke < autoMs;
+  if (on != display::isOn()) display::setOn(on);
+}
+#endif
+
 void loop() {
   const uint32_t now = millis();
   usbWatch(now);
@@ -3239,7 +3869,26 @@ void loop() {
     }
   }
 #endif
-#if !defined(SS_HAS_DISPLAY) && defined(RGB_BUILTIN)
+#if defined(SS_STATUS_LED)
+  // One plain LED (the Stamp-C5's blue one on G28): the same signals as the RGB LED below,
+  // as blink patterns. Identify = twice a second, waiting to be paired / pairing open =
+  // a short blip every 2 s. (A single small LED flashing 4x a second was easy to miss.)
+  {
+    static int8_t last = -1;
+    bool on = false;
+    if ((int32_t)(identifyUntil - now) > 0 || (unpaired && nodePair.blinking(now))) on = (now / 250) % 2;
+    else if (unpaired) on = now % 2000 < 200;
+    else if (runRole == RUN_MASTER && masterPair.active(now)) on = now % 2000 < 200;
+    // Paired and running: steady on, or dark in stealth (the node's SCREEN setting on the
+    // master is its LED: OFF = stealth; IDENTIFY still flashes)
+    else if (runRole == RUN_NODE && paired) on = !(cfg.cfg_version && (cfg.node_flags & NF_DISPLAY_OFF));
+    if ((int8_t)on != last) {
+      if (last < 0) pinMode(SS_STATUS_LED, OUTPUT);
+      last = (int8_t)on;
+      digitalWrite(SS_STATUS_LED, on == SS_STATUS_LED_ON);
+    }
+  }
+#elif !defined(SS_HAS_DISPLAY) && defined(RGB_BUILTIN)
   // A board without a screen talks through its RGB LED:
   //   fast white  identify, or the master's IDENTIFY while pairing ("this one")
   //   slow blue   unpaired: waiting to be paired
@@ -3247,9 +3896,11 @@ void loop() {
   {
     static uint32_t lastColor = 0xFFFFFFFF;
     uint32_t color = 0;
-    if ((int32_t)(identifyUntil - now) > 0 || (unpaired && nodePair.blinking(now))) color = (now / 125) % 2 ? 0xFFFFFF : 0;
+    if ((int32_t)(identifyUntil - now) > 0 || (unpaired && nodePair.blinking(now))) color = (now / 250) % 2 ? 0xFFFFFF : 0;
     else if (unpaired) color = (now / 600) % 2 ? 0x000040 : 0;
     else if (runRole == RUN_MASTER && masterPair.active(now)) color = (now / 600) % 2 ? 0x004000 : 0;
+    else if (runRole == RUN_NODE && paired && !(cfg.cfg_version && (cfg.node_flags & NF_DISPLAY_OFF)))
+      color = 0x000800;   // running: dim green, or dark in stealth (SCREEN OFF on the master)
     if (color != lastColor) {
       lastColor = color;
       rgbLedWrite(RGB_BUILTIN, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
@@ -3258,6 +3909,8 @@ void loop() {
 #endif
   // BOOT held 5 s: a node forgets its master and waits to be paired again; a master
   // opens pairing (ADD NODE without the page).
+#if !defined(SS_V8) && !defined(SS_STATUS_LED)   // V8: GPIO 28 is its activity LED, pairing is on the screen.
+                                                 // Stamp-C5: G28 drives the blue LED (no button to hold)
   if (runRole != RUN_STANDALONE) {
     static uint32_t downSince = 0;
     static bool fired = false;
@@ -3269,10 +3922,17 @@ void loop() {
         else if (runRole == RUN_MASTER) masterPair.start(now);
       }
     } else {
+#if defined(SS_HAS_DISPLAY) && !defined(SS_DISPLAY_TEMBED)
+      if (downSince && !fired && now - downSince > 40 && now - downSince < 1500) heltecPoke(now);   // a short press: screen on
+#endif
       downSince = 0;
       fired = false;
     }
   }
+#endif
+#if defined(SS_HAS_DISPLAY) && !defined(SS_DISPLAY_TEMBED)
+  heltecScreen(now);
+#endif
   uint32_t t0 = millis();
   handleSerial(now);
 #ifdef SS_GPS
@@ -3286,10 +3946,30 @@ void loop() {
   phaseMs[LP_HITS] += millis() - t0;
   if (runRole == RUN_NODE) loopNode(now);
   else loopTable(now);
+#ifdef SS_V8
+  {
+    const uint32_t s0 = millis();
+    v8Screen(now);
+    phaseMs[LP_SCREEN] += millis() - s0;
+    static uint32_t lastBatt = 0;
+    if (now - lastBatt >= 30000) { lastBatt = now; battPct = v8::batteryPercent(); cyd::setBattery(battPct); }
+  }
+#endif
   if (queryDone) {
     queryDone = false;
     Out.println(queryJson);
     if (queryName.len && table) table->setName(queryName);
+    askLast = askNext;
+  }
+  if (ringDone) {   // RING finished: a node tells the master, the master (or standalone) shows it
+    ringDone = false;
+    Out.printf("[ring] %s\n", ringResultName(ringEv.channel));
+    if (runRole == RUN_NODE) {
+      uint8_t buf[32];
+      if (paired) espLink.send(coreMac, MSG_EVENT, myId, buf, encodeEvent(ringEv, buf, sizeof(buf)));
+    } else {
+      emitEvent(ringEv, runRole == RUN_MASTER ? kLocalSlot : -1);
+    }
   }
   if (inspectReady && now - inspectLastMs >= 250) {
     InspectBuf h;
@@ -3354,6 +4034,15 @@ void loop() {
   {  // the memory report once, 30 s after starting (the logger catches it; boot lines come too early)
     static bool memShown = false;
     if (!memShown && now > 30000) { memShown = true; memReport(); }
+    static uint32_t failsShown = 0;
+    if (allocFails != failsShown && now - lastFailLog > 5000) {
+      failsShown = allocFails;
+      lastFailLog = now;
+      Out.printf("[mem] allocation failed (%lu so far): %lu bytes, caps 0x%lx, in %s; free %lu, largest block %lu\n",
+                 (unsigned long)failsShown, (unsigned long)allocFailSize, (unsigned long)allocFailCaps,
+                 allocFailFn ? allocFailFn : "?", (unsigned long)ESP.getFreeHeap(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
   }
   // Master or standalone: the radio always hears something on channel 6 (beacons, the
   // nodes). Nothing at all for 90 s means Wi-Fi didn't start properly (seen once right
@@ -3373,8 +4062,24 @@ void loop() {
   if (runRole == RUN_MASTER) {
     const uint32_t pass = millis() - now;
     if (pass > loopMaxMs) loopMaxMs = pass;
+    uint8_t worst = 0;
+    for (uint8_t i = 1; i < LP_COUNT; ++i)
+      if (phaseMs[i] > phaseMs[worst]) worst = i;
+    const uint32_t lowKb = ESP.getMinFreeHeap() / 1024;
+    if (!heapLowKb || lowKb < heapLowKb) {
+      if (heapLowKb && lowKb + 2 <= heapLowKb && lowKb < 40)
+        Out.printf("[mem] free memory low point now %lu KB (was %lu), in a %lu ms pass, longest part %s; "
+                   "now free %lu, largest block %lu, PSRAM free %lu KB\n",
+                   (unsigned long)lowKb, (unsigned long)heapLowKb, (unsigned long)pass, kPhaseNames[worst],
+                   (unsigned long)ESP.getFreeHeap(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                   (unsigned long)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+      heapLowKb = lowKb;
+      heapLowAt = millis();
+      heapLowPhase = worst;
+    }
     if (pass > kSlowPassMs) {
       ++slowPasses;
+      ++slowBy[worst];
       static uint32_t lastSlowLog = 0;
       if (millis() - lastSlowLog > 5000) {
         lastSlowLog = millis();

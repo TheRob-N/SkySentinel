@@ -11,8 +11,13 @@ static constexpr uint32_t kListedMs = 60000;   // gone from the list after a min
 static constexpr uint32_t kQuietMs = 10000;    // dimmed after 10 s
 static constexpr uint32_t kAlertHoldMs = 60000;
 
+static uint8_t ownerFlags(const Device& d) {
+  const uint8_t o = trackerOwner(d.sig_id);
+  return o == TO_SEPARATED ? DR_SEPARATED : o == TO_NEAR_OWNER ? DR_NEAR_OWNER : 0;
+}
+
 uint8_t alertLevel(const Device& d) {
-  if (d.category == CAT_TRACKER && d.sig_id == SIG_FINDMY_SEPARATED) return 2;
+  if (d.category == CAT_TRACKER && trackerOwner(d.sig_id) == TO_SEPARATED) return 2;   // away from its owner
   const bool strong = d.flags & SF_STRONG_MATCH;
   if ((d.category == CAT_FLOCK || d.category == CAT_BODYCAM) && (strong || d.conf >= 75)) return 2;
   if ((kSurveillanceMask & catBit(d.category)) && d.conf >= 40) return 1;
@@ -118,7 +123,7 @@ void buildDeviceView(const DeviceTable& table, uint32_t now_ms, CatMask cats, ui
     r.rssi = d.rssi_last;
     r.conf = d.conf;
     r.flags = (uint8_t)(((d.flags & SF_STRONG_MATCH) ? DR_STRONG : 0) | (d.follow_alerted ? DR_FOLLOWING : 0) |
-                        ((d.flags & SF_RANDOM_ADDR) ? DR_RANDOM : 0));
+                        ((d.flags & SF_RANDOM_ADDR) ? DR_RANDOM : 0) | ownerFlags(d));
     const uint32_t age = (now_ms - d.last_ms) / 1000;
     r.age_s = (uint8_t)(age > 255 ? 255 : age);
     r.radio = radioOf(d);
@@ -139,7 +144,7 @@ void buildDetail(DeviceTable& table, uint32_t id, uint32_t now_ms, DashDetail& o
   out.radio = radioOf(*d);
   out.conf = d->conf;
   out.flags = (uint8_t)(((d->flags & SF_STRONG_MATCH) ? DR_STRONG : 0) | (d->follow_alerted ? DR_FOLLOWING : 0) |
-                        ((d->flags & SF_RANDOM_ADDR) ? DR_RANDOM : 0) | (d->spoofed ? DR_SPOOFED : 0));
+                        ((d->flags & SF_RANDOM_ADDR) ? DR_RANDOM : 0) | (d->spoofed ? DR_SPOOFED : 0) | ownerFlags(*d));
   out.channel = d->channel;
   out.rotations = d->rotations;
   out.places = d->places;

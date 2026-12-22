@@ -1,6 +1,7 @@
 """Checks tools/ssproto.py against the C++ encoder (test/host/test_bin --golden)."""
 import os
 import random
+import re
 import subprocess
 import sys
 import unittest
@@ -85,6 +86,17 @@ class TestProtocol(unittest.TestCase):
         raw[9] ^= 0xFF
         with self.assertRaises(sp.ProtocolError):
             sp.decode_frame(bytes(raw))
+
+
+class TestVersions(unittest.TestCase):
+    def test_console_matches_firmware(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        fw = re.search(r'#define SS_RELEASE "([^"]+)"', open(os.path.join(root, "lib/sscore/ss_version.h")).read()).group(1)
+        page = open(os.path.join(root, "webui/index.html"), encoding="utf-8").read()
+        ui = re.search(r'const UI_RELEASE = "([^"]+)"', page).group(1)
+        shown = re.search(r'id="uiVer"[^>]*>([^<]+)<', page).group(1)
+        self.assertEqual(ui, fw, "webui UI_RELEASE must match SS_RELEASE")
+        self.assertEqual(shown, fw)
 
 
 if __name__ == "__main__":

@@ -152,6 +152,7 @@ enum SigId : uint16_t {
   // Trackers
   SIG_FINDMY_SEPARATED = 40, SIG_FINDMY_NEAR_OWNER, SIG_SMARTTAG, SIG_TILE, SIG_GOOGLE_FMDN, SIG_DULT, SIG_CHIPOLO,
   SIG_FINDMY_ACCESSORY,
+  SIG_GOOGLE_FMDN_SEPARATED = 48, SIG_DULT_SEPARATED, SIG_DULT_NEAR_OWNER,   // 2.2.1
   // Drones
   SIG_REMOTE_ID_BLE = 60, SIG_REMOTE_ID_WIFI, SIG_DJI_DRONEID, SIG_DJI_MFGR, SIG_DJI_OUI, SIG_PARROT_OUI,
   SIG_SKYDIO_OUI, SIG_DRONE_SSID,
@@ -188,6 +189,18 @@ enum SigId : uint16_t {
   // 802.15.4 (C5 nodes, 2.1.6)
   SIG_ZIGBEE = 260, SIG_ZIGBEE_COORD, SIG_THREAD, SIG_154_OTHER,
 };
+
+// A tracker's own word on whether it's with its owner, from its advert. Trackers only ring
+// for a stranger (RING) when separated, and one that's separated AND traveling with you is
+// the stalking case. Apple Find My: the full key (length 25) only while separated. Google
+// Find Hub: Eddystone frame 0x40, 0x41 in unwanted-tracking protection mode. The Apple /
+// Google standard (DULT, 0xFCB2): a near-owner bit.
+enum TrackerOwner : uint8_t { TO_UNKNOWN = 0, TO_NEAR_OWNER = 1, TO_SEPARATED = 2 };
+inline uint8_t trackerOwner(uint8_t sig) {
+  if (sig == SIG_FINDMY_SEPARATED || sig == SIG_GOOGLE_FMDN_SEPARATED || sig == SIG_DULT_SEPARATED) return TO_SEPARATED;
+  if (sig == SIG_FINDMY_NEAR_OWNER || sig == SIG_GOOGLE_FMDN || sig == SIG_DULT_NEAR_OWNER) return TO_NEAR_OWNER;
+  return TO_UNKNOWN;
+}
 
 struct Match {
   uint8_t category = CAT_NONE;

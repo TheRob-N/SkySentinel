@@ -1,4 +1,7 @@
 #ifdef SS_CYD
+#if defined(SS_V8) && !defined(SS_CYD_PREVIEW)
+#include <esp_heap_caps.h>
+#endif
 #include "cyd_ui.h"
 
 #include <Adafruit_GFX.h>
@@ -13,6 +16,20 @@
 #include "ss_follow.h"
 #include "ss_touch.h"
 
+#ifdef SS_V8
+// Marauder V8 (JCMK, ESP32-C5): ILI9341 2.8" with an XPT2046 touch controller, and the
+// SD card, all on one SPI bus (the C5's SPI2 pins). No RGB LED, speaker or BOOT escape;
+// the battery level comes from the master (fuel gauge on I2C), set with setBattery().
+#define TFT_SCK 6
+#define TFT_MISO 2
+#define TFT_MOSI 7
+#define TFT_CS 23
+#define TFT_DC 24
+#define TFT_RST 0
+#define TFT_BL 8
+#define T_CS 3
+#define V8_SD_CS 10
+#else
 // Both boards (ESP32-2432S028 and LCDWiki ESP32-32E) wire the screen, touch and SD
 // card the same way. They differ in the RGB LED's red pin, GPIO 34 (light sensor vs
 // battery) and the speaker amp's enable pin.
@@ -35,14 +52,18 @@
 #define AMP_EN_32E 4      // ESP32-32E: speaker amp enable, low = on
 #define LED_R_2432 4
 #define LED_R_32E 22
+#endif
 
 namespace ss {
 namespace cyd {
 
-static constexpr int16_t W = 320, H = 240;
-static const TouchTargets kTargets{24, 296, 24, 216};
+// Landscape 320 x 240 or portrait 240 x 320 (SETTINGS > Screen). Everything below is
+// laid out from W and H; layout() sets the few numbers that differ.
+static int16_t W = 320, H = 240;
+static bool portrait() { return H > W; }
+static TouchTargets targets() { return TouchTargets{24, (int16_t)(W - 24), 24, (int16_t)(H - 24)}; }
 
-enum Board : uint8_t { BOARD_UNSET = 0, BOARD_2432 = 1, BOARD_32E = 2 };
+enum Board : uint8_t { BOARD_UNSET = 0, BOARD_2432 = 1, BOARD_32E = 2, BOARD_V8 = 3 };
 enum Chip : uint8_t { CHIP_AUTO = 0, CHIP_ILI9341 = 1, CHIP_ST7789 = 2 };
 
 enum TouchBus : uint8_t { TB_UNKNOWN = 0, TB_OWN = 1 /* CYD: own pins 25/32/39 */, TB_SHARED = 2 /* on the display's SPI */ };
@@ -63,14 +84,23 @@ struct Settings {
   uint8_t bright_day = 0;     // backlight %, 0 = default (100)
   uint8_t bright_night = 0;   // backlight %, 0 = default (25)
   uint8_t clear_s = 0;        // alert banner clears after: 0 = default (60 s), 30/60, 5 = 5 min, 255 = never
+  uint8_t portrait = 0;       // 1 = portrait (240 x 320)
+  uint8_t calp_rot = 0;       // rot180 when the portrait touch was calibrated
+  TouchCal cal_p;             // touch calibration for portrait (landscape uses cal)
 };
 
 static Preferences* prefs_ = nullptr;
 static Settings set_;
 static uint8_t chip_ = CHIP_ST7789;   // what's actually driving the screen
 static uint32_t chipId_ = 0;
+#ifdef SS_V8
+static SPIClass tftSpi(FSPI);
+static uint8_t v8Batt_ = 255;
+#else
 static SPIClass tftSpi(HSPI);
-static Adafruit_SPITFT* tft = nullptr;
+#endif
+static Adafruit_SPITFT* lcd_ = nullptr;   // the panel itself
+static Adafruit_GFX* tft = nullptr;       // where drawing goes: the panel, or a row being built off-screen (V8)
 
 // ---------------------------------------------------------------------------
 // Colors (RGB565), rebuilt when "swap red/blue" changes
@@ -148,6 +178,13 @@ static uint8_t detectChip() {
   pinMode(TFT_DC, OUTPUT);
   digitalWrite(TFT_CS, HIGH);
   tftSpi.begin(TFT_SCK, TFT_MISO, TFT_MOSI, -1);
+#ifdef SS_V8
+  pinMode(TFT_RST, OUTPUT);   // the V8 has its own reset line for the panel
+  digitalWrite(TFT_RST, LOW);
+  delay(10);
+  digitalWrite(TFT_RST, HIGH);
+  delay(120);
+#endif
   // Software reset first: the panel's reset line is tied to the ESP32's.
   tftSpi.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
   digitalWrite(TFT_CS, LOW);
@@ -171,18 +208,26 @@ static bool chipGuessed_ = false;  // detection got no answer; the first setup s
 
 static bool invertOn() { return set_.invert >= 0 ? set_.invert != 0 : chip_ == CHIP_ST7789; }
 
+static void layout();
+static void applyRotation() {
+  tft->setRotation(set_.portrait ? (set_.rot180 ? 2 : 0) : (set_.rot180 ? 3 : 1));
+  W = tft->width();
+  H = tft->height();
+  layout();
+}
+
 static void initPanel() {
   if (chip_ == CHIP_ILI9341) {
     Adafruit_ILI9341* t = new Adafruit_ILI9341(&tftSpi, TFT_DC, TFT_CS, -1);
     t->begin(40000000);
-    tft = t;
+    tft = lcd_ = t;
   } else {
     Adafruit_ST7789* t = new Adafruit_ST7789(&tftSpi, TFT_CS, TFT_DC, -1);
     t->init(240, 320);
     t->setSPISpeed(40000000);
-    tft = t;
+    tft = lcd_ = t;
   }
-  tft->setRotation(set_.rot180 ? 3 : 1);
+  applyRotation();
   tft->invertDisplay(invertOn());
   tft->setTextWrap(false);
   tft->cp437(true);
@@ -195,6 +240,19 @@ static void backlight(bool on) {
   const uint8_t level = !on ? 0 : (uint8_t)(pct * 255 / 100);
   if (blPwm_) ledcWrite(TFT_BL, level);
   else { pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, on ? HIGH : LOW); }
+}
+
+// Screen sleep (2.2.1): backlight off and the panel asleep (it keeps its picture; the touch
+// controller is a separate chip and keeps listening). A finger held half a second wakes it.
+static bool asleep_ = false;
+static uint32_t awakeUntil_ = 0;   // screen set OFF / STEALTH: awake until then after a touch or alert
+static uint16_t wakeSeq_ = 0;      // the alert last checked for waking
+static bool stealth_ = false;      // LED and beeps off too
+static bool sleepNow_ = false;     // SCREEN > TURN OFF NOW
+static void panelSleep(bool sleep) {
+  if (!lcd_) return;
+  if (sleep) { backlight(false); lcd_->sendCommand(0x10); }        // SLPIN (ILI9341 and ST7789 alike)
+  else { lcd_->sendCommand(0x11); delay(6); backlight(true); }      // SLPOUT: 5 ms before the next command
 }
 
 static void startDisplay() {
@@ -225,7 +283,7 @@ static void switchChip() {
 // middle of a character): one '?' per character it can't draw, stray bytes dropped.
 // Writes forward only, so it's safe on its own buffer.
 static const char* plain(const char* s) {
-  static char buf[96];
+  static char buf[200];
   size_t o = 0;
   for (const uint8_t* p = (const uint8_t*)s; *p && o < sizeof(buf) - 1;) {
     const uint8_t c = *p;
@@ -252,6 +310,52 @@ static void textCenter(int16_t cx, int16_t y, uint8_t size, uint16_t fg, uint16_
   s = plain(s);
   text(cx - (int16_t)strlen(s) * 3 * size, y, size, fg, bg, s);
 }
+// Centered, one size smaller when it wouldn't fit the width
+static void textCenterFit(int16_t y, uint8_t size, uint16_t fg, const char* s) {
+  s = plain(s);
+  while (size > 1 && (int16_t)strlen(s) * 6 * size > W - 8) --size;
+  textCenter(W / 2, y, size, fg, BG, s);
+}
+// Word-wrapped text from (x, y), at most `cols` characters a line; returns the next y
+// wrapPad_: each line padded with spaces to the full width, so new text drawn over old
+// covers it without clearing first (no flash). wrapDry_: only count (returns the y it would end at).
+static bool wrapPad_ = false, wrapDry_ = false;
+static int16_t wrap(int16_t x, int16_t y, uint8_t cols, uint16_t fg, const char* s, int16_t lineH = 12) {
+  char line[64];
+  s = plain(s);
+  char buf[160];
+  snprintf(buf, sizeof(buf), "%s", s);
+  const char* p = buf;
+  if (cols >= sizeof(line)) cols = sizeof(line) - 1;
+  while (*p) {
+    size_t n = strlen(p);
+    if (n > cols) {
+      n = cols;
+      while (n > 0 && p[n] != ' ') --n;   // break at the last space that fits
+      if (n == 0) n = cols;
+    }
+    memcpy(line, p, n);
+    line[n] = '\0';
+    if (wrapPad_) {   // pad the copy only: n still says how much of the text this line took
+      size_t k = n;
+      while (k < cols && k < sizeof(line) - 1) line[k++] = ' ';
+      line[k] = '\0';
+    }
+    if (!wrapDry_) {
+      tft->setTextSize(1);
+      tft->setTextColor(fg, BG);
+      tft->setCursor(x, y);
+      tft->print(line);
+    }
+    y += lineH;
+    p += n;
+    while (*p == ' ') ++p;
+  }
+  return y;
+}
+// Columns of size-1 text that fit between x and the right edge (less `right`)
+static uint8_t colsFrom(int16_t x, int16_t right = 6) { return (uint8_t)((W - x - right) / 6); }
+
 // Copy at most n characters (keeps the screen tidy)
 static const char* fit(const char* s, size_t n) {
   static char buf[64];
@@ -334,8 +438,12 @@ static void drawSplash() {
   tft->fillScreen(BG);
   drawLogo((W - SKYLOGO_BIG_W) / 2, 30, true, bgRgb_);
   drawAlphaImage((W - TXT_SUBTITLE_W) / 2, 70, TXT_SUBTITLE, TXT_SUBTITLE_W, TXT_SUBTITLE_H, accentRgb_, bgRgb_);
-  tft->drawFastHLine(60, 98, W - 120, LINE);
-  textCenter(W / 2, 222, 1, DIM, BG, "SkySentinel " SS_RELEASE "  -  CYD node + dashboard");
+  tft->drawFastHLine(W / 5, 98, W - 2 * (W / 5), LINE);
+#ifdef SS_V8
+  textCenter(W / 2, H - 18, 1, DIM, BG, "SkySentinel " SS_RELEASE " - Marauder V8 master");
+#else
+  textCenter(W / 2, H - 18, 1, DIM, BG, "SkySentinel " SS_RELEASE " - CYD dashboard");
+#endif
   splash_ = true;
   splashLine_ = 0;
   splashUntil_ = millis() + 2500;
@@ -375,7 +483,7 @@ static bool changed(Part p, const char* what, uint32_t extra = 0) {
   return true;
 }
 static void forgetParts() { memset(partHash_, 0, sizeof(partHash_)); }
-static constexpr int16_t kTabY = 216;   // the tab bar along the bottom
+static int16_t kTabY = 216;   // the tab bar along the bottom (H - 24)
 static void drawTabs();
 
 // ---------------------------------------------------------------------------
@@ -389,6 +497,9 @@ struct TouchRead { int z; uint16_t xs[3], ys[3]; };
 // thrown away, power down at the end so the pen interrupt works again.
 // The original CYD's own touch pins (25/32/39/33): bit-banged, because the ESP32's
 // second SPI bus (VSPI) is the SD card's. Same sequence as xptRead below, ~250 kHz.
+#ifdef SS_V8
+static void xptReadBitbang(TouchRead& r) { r = TouchRead(); }   // touch is always on the display bus
+#else
 static uint16_t bbXfer(uint16_t out, int bits) {
   uint16_t in = 0;
   for (int i = bits - 1; i >= 0; --i) {
@@ -417,6 +528,7 @@ static void xptReadBitbang(TouchRead& r) {
   r.xs[2] = bbXfer(0, 16) >> 3;
   digitalWrite(T_CS, HIGH);
 }
+#endif
 static void xptRead(SPIClass& spi, TouchRead& r) {
   spi.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
   digitalWrite(T_CS, LOW);
@@ -453,8 +565,13 @@ static uint32_t lastTouchLog_ = 0;
 // nothing (that panel doesn't drive its data-out line), so it can't be mistaken.
 static bool touchRaw(int16_t& rx, int16_t& ry) {
   TouchRead r;
+#ifdef SS_V8
+  set_.touch_bus = TB_SHARED;
+#endif
   if (set_.touch_bus == TB_UNKNOWN) {
+#ifndef SS_V8
     if (digitalRead(T_IRQ) == HIGH) return false;
+#endif
     TouchRead own;
     readTouch(TB_SHARED, r);
     readTouch(TB_OWN, own);
@@ -475,7 +592,9 @@ static bool touchRaw(int16_t& rx, int16_t& ry) {
     Serial.printf("[cyd] touch is on %s\n", set_.touch_bus == TB_SHARED ? "the display's SPI bus" : "its own pins");
   } else {
     // The pen line is wired on both boards; on the display bus trust pressure alone too.
+#ifndef SS_V8
     if (set_.touch_bus == TB_OWN && digitalRead(T_IRQ) == HIGH) return false;
+#endif
     readTouch(set_.touch_bus, r);
   }
   if (r.z < 400) return false;
@@ -498,23 +617,27 @@ static bool touchRaw(int16_t& rx, int16_t& ry) {
   return true;
 }
 
-static bool touchScreen(int16_t& x, int16_t& y) {
-  int16_t rx, ry;
-  if (!touchRaw(rx, ry) || !set_.cal.valid()) return false;
-  touchMap(set_.cal, kTargets, rx, ry, W, H, x, y);
-  if (set_.rot180 != set_.cal_rot) { x = W - 1 - x; y = H - 1 - y; }
-  return true;
+// Each orientation has its own touch calibration (taken the first time it's used).
+static const TouchCal& curCal() { return set_.portrait ? set_.cal_p : set_.cal; }
+static uint8_t curCalRot() { return set_.portrait ? set_.calp_rot : set_.cal_rot; }
+static void mapTouch(int16_t rx, int16_t ry, int16_t& x, int16_t& y) {
+  touchMap(curCal(), targets(), rx, ry, W, H, x, y);
+  if (set_.rot180 != curCalRot()) { x = W - 1 - x; y = H - 1 - y; }
 }
 
 // ---------------------------------------------------------------------------
 // LED and beeper
 
+#ifdef SS_V8
+static void led(bool, bool, bool) {}
+#else
 static uint8_t ledR() { return set_.board == BOARD_32E ? LED_R_32E : LED_R_2432; }
 static void led(bool r, bool g, bool b) {  // common anode: low = lit
   digitalWrite(ledR(), r ? LOW : HIGH);
   digitalWrite(LED_G, g ? LOW : HIGH);
   digitalWrite(LED_B, b ? LOW : HIGH);
 }
+#endif
 static uint32_t ledUntil_ = 0;
 static uint8_t ledLevel_ = 0;
 static uint32_t beepAt_[4] = {0};  // start times of the beeps still to play
@@ -531,6 +654,7 @@ static void playBeeps(uint32_t now) {
   ampUntil_ = now + 900;
 }
 static void alertSignal(uint8_t level, uint32_t now) {
+  if (stealth_) return;   // no LED, no beeps
   ledLevel_ = level;
   ledUntil_ = now + (level >= 2 ? 4000 : 1500);
   if (level >= 2 && set_.beep) playBeeps(now);
@@ -545,6 +669,9 @@ static void runSignals(uint32_t now) {
     ledLevel_ = 0;
     led(false, false, false);
   }
+#ifdef SS_V8
+  return;   // no speaker
+#endif
   // Beeps: 2.4 kHz, 120 ms each
   bool want = false;
   for (uint32_t& t : beepAt_) {
@@ -558,31 +685,38 @@ static void runSignals(uint32_t now) {
   const bool amp = ampUntil_ && (int32_t)(ampUntil_ - now) > 0;
   if (amp != ampOn) {
     ampOn = amp;
+#ifndef SS_V8
     if (set_.board == BOARD_32E) digitalWrite(AMP_EN_32E, amp ? LOW : HIGH);
+#endif
     if (!amp) ampUntil_ = 0;
   }
   if (want != beeping_) {
     beeping_ = want;
+#ifndef SS_V8
     if (!beeperReady_) beeperReady_ = ledcAttach(SPEAKER, 2400, 8);
     if (beeperReady_) ledcWriteTone(SPEAKER, want ? 2400 : 0);
+#endif
   }
 }
 
 // ---------------------------------------------------------------------------
 // State
 
-enum Screen : uint8_t { S_CAL, S_BOARD, S_DISPLAY, S_DASH, S_SETTINGS, S_CHIP, S_DEVICES, S_DETAIL, S_EVENTS, S_NODES, S_SD, S_ALERTS };
+enum Screen : uint8_t { S_CAL, S_BOARD, S_DISPLAY, S_DASH, S_SETTINGS, S_CHIP, S_DEVICES, S_DETAIL, S_EVENTS, S_NODES, S_SD, S_ALERTS, S_PAIR,
+                        S_SCREEN, S_NODE };
 static Screen screen_ = S_DASH;
 static bool fullSetup_ = false;      // walking through all setup steps
 static bool redraw_ = true;
 static uint8_t calStep_ = 0;
 static int16_t calRaw_[3][2];
 static bool calFailed_ = false;
+static bool calFromDisplay_ = false;   // calibrating after turning the screen: back to the display check
 
 static Dash dash_;
 static bool haveDash_ = false;
 static uint32_t dashMs_ = 0;
 static uint16_t ackedSeq_ = 0;       // alert the user tapped away
+static NodeState lastPair_;   // the parts of the latest state that taps need (pairing, this board's screen)
 static uint16_t seenSeq_ = 0;
 static bool firstDash_ = true;
 static CatMask pendingCats_ = 0;    // tile taps not yet confirmed by the master (xor mask)
@@ -623,7 +757,7 @@ static void go(Screen s) {
   redraw_ = true;
   lastActivity_ = millis();
   const uint8_t view = s == S_DEVICES ? DV_DEVICES : s == S_DETAIL ? DV_DETAIL : s == S_EVENTS ? DV_EVENTS
-                       : s == S_NODES ? DV_NODES : DV_NONE;
+                       : (s == S_NODES || s == S_NODE) ? DV_NODES : DV_NONE;
   if (s == S_DASH || s == S_DEVICES || s == S_DETAIL || s == S_EVENTS || s == S_NODES) lastTab_ = s == S_DETAIL ? S_DEVICES : s;
   if (view != viewWant_ || view == DV_DETAIL) {
     const uint16_t off = view == viewWant_ ? viewOffset_ : 0;
@@ -653,24 +787,30 @@ static void drawChip() {
   textCenter(W / 2, 92, 2, TEXT, BG, "Can you read this?");
   textCenter(W / 2, 128, 1, OK, BG, "Yes, dark background: tap the screen.");
   textCenter(W / 2, 150, 1, WARN, BG, "Mirrored, light, garbled or blank:");
-  textCenter(W / 2, 164, 1, WARN, BG, "press BOOT once to try the other display.");
+#ifdef SS_V8
+  textCenter(W / 2, 164, 1, WARN, BG, "\"cyd driver st7789\" on the console.");
+#else
+  textCenter(W / 2, 164, 1, WARN, BG, "press BOOT to try the other display.");
+#endif
   char b[40];
   snprintf(b, sizeof(b), "now trying: %s", chip_ == CHIP_ILI9341 ? "ILI9341" : "ST7789");
   textCenter(W / 2, 200, 1, MUTED, BG, b);
 }
 
-static const Button kBoard2432{12, 70, 296, 60};
-static const Button kBoard32E{12, 142, 296, 60};
+static Button kBoard2432{12, 70, 296, 60};
+static Button kBoard32E{12, 142, 296, 60};
 
 static void drawCal() {
   tft->fillScreen(BG);
   textCenter(W / 2, 92, 2, ACCENT, BG, "TOUCH SETUP");
   char b[48];
-  snprintf(b, sizeof(b), "Tap the cross with a fingernail (%u of 3)", calStep_ + 1);
+  snprintf(b, sizeof(b), "Tap the cross (%u of 3)", calStep_ + 1);
   textCenter(W / 2, 118, 1, TEXT, BG, b);
-  if (calFailed_) textCenter(W / 2, 134, 1, WARN, BG, "Those taps didn't line up. Once more.");
-  const int16_t px = calStep_ == 1 ? kTargets.right : kTargets.left;
-  const int16_t py = calStep_ == 2 ? kTargets.bottom : kTargets.top;
+  textCenter(W / 2, 132, 1, MUTED, BG, "with a fingernail");
+  if (calFailed_) textCenter(W / 2, 150, 1, WARN, BG, "Those taps didn't line up. Again.");
+  const TouchTargets t = targets();
+  const int16_t px = calStep_ == 1 ? t.right : t.left;
+  const int16_t py = calStep_ == 2 ? t.bottom : t.top;
   tft->drawFastHLine(px - 12, py, 25, WHITE);
   tft->drawFastVLine(px, py - 12, 25, WHITE);
   tft->drawCircle(px, py, 6, CRIT);
@@ -682,43 +822,50 @@ static void drawBoard() {
   textCenter(W / 2, 46, 1, MUTED, BG, "Look at the USB ports on its edge");
   drawButton(kBoard2432, "Two USB ports (micro-USB + USB-C)\nESP32-2432S028, the classic CYD", TEXT,
              set_.board == BOARD_2432 ? LINE : PANEL, ACCENT);
-  drawButton(kBoard32E, "One USB-C, battery plug, BOOT + RESET\nESP32-32E (LCDWiki 2.8\")", TEXT,
+  drawButton(kBoard32E, "USB-C, battery plug, BOOT + RESET\nESP32-32E (LCDWiki 2.8\")", TEXT,
              set_.board == BOARD_32E ? LINE : PANEL, ACCENT);
 }
 
-static const Button kDispInvert{8, 150, 98, 36};
-static const Button kDispSwap{111, 150, 98, 36};
-static const Button kDispRotate{214, 150, 98, 36};
-static const Button kDispOk{8, 194, 304, 38};
+static Button kDispInvert{8, 150, 98, 36};
+static Button kDispSwap{111, 150, 98, 36};
+static Button kDispRotate{214, 150, 98, 36};
+static Button kDispPortrait{240, 150, 72, 36};
+static Button kDispOk{8, 194, 304, 38};
 
 static void drawDisplayCheck() {
   tft->fillScreen(BG);
   textCenter(W / 2, 8, 2, ACCENT, BG, "DISPLAY CHECK");
   const char* names[4] = {"RED", "GREEN", "BLUE", "WHITE"};
   const uint16_t cols[4] = {rgb(255, 0, 0), rgb(0, 255, 0), rgb(0, 0, 255), WHITE};
+  const int16_t sw = (W - 24 - 18) / 4, sh = portrait() ? 70 : 50;
   for (int i = 0; i < 4; ++i) {
-    const int16_t x = 12 + i * 76;
-    tft->fillRect(x, 34, 68, 50, cols[i]);
-    textCenter(x + 34, 90, 1, TEXT, BG, names[i]);
+    const int16_t x = 12 + i * (sw + 6);
+    tft->fillRect(x, 34, sw, sh, cols[i]);
+    textCenter(x + sw / 2, 40 + sh, 1, TEXT, BG, names[i]);
   }
-  textCenter(W / 2, 108, 1, TEXT, BG, "Background dark, colors match their names,");
-  textCenter(W / 2, 120, 1, TEXT, BG, "text right way up?");
+  const int16_t ty = 58 + sh;
+  wrap(portrait() ? 12 : 34, ty, portrait() ? 36 : 42, TEXT, "Background dark, colors match their names, text right way up?");
   char b[48];
   snprintf(b, sizeof(b), "Display chip: %s (%s)", chip_ == CHIP_ILI9341 ? "ILI9341" : "ST7789",
            set_.chip == CHIP_AUTO ? "found" : "set");
-  textCenter(W / 2, 134, 1, MUTED, BG, b);
-  drawButton(kDispInvert, "Flip dark/light", TEXT, PANEL, LINE);
-  drawButton(kDispSwap, "Swap red/blue", TEXT, PANEL, LINE);
-  drawButton(kDispRotate, "Upside down", TEXT, PANEL, LINE);
+  textCenter(W / 2, ty + (portrait() ? 30 : 26), 1, MUTED, BG, b);
+  drawButton(kDispInvert, "Invert\ndark/light", TEXT, PANEL, LINE);
+  drawButton(kDispSwap, "Swap\nred/blue", TEXT, PANEL, LINE);
+  drawButton(kDispRotate, "Upside\ndown", TEXT, PANEL, LINE);
+  drawButton(kDispPortrait, set_.portrait ? "Landscape\nturn it" : "Portrait\nturn it", TEXT, PANEL, LINE);
   drawButton(kDispOk, "LOOKS GOOD", BG, OK, OK);
 }
 
 // ---------------------------------------------------------------------------
 // Dashboard
 
-static const Button kHeader{0, 0, W, 22};
-static const Button kBanner{0, 24, W, 32};
-static Button tileBtn(uint8_t i) { return Button{(int16_t)(4 + (i % 4) * 79), (int16_t)(60 + (i / 4) * 40), 75, 37}; }
+static Button kHeader{0, 0, 320, 22};
+static Button kBanner{0, 24, 320, 32};
+// Tiles: 4 x 2 in landscape, 2 x 4 in portrait
+static Button tileBtn(uint8_t i) {
+  if (portrait()) return Button{(int16_t)(4 + (i % 2) * 118), (int16_t)(60 + (i / 2) * 40), 114, 37};
+  return Button{(int16_t)(4 + (i % 4) * 79), (int16_t)(60 + (i / 4) * 40), 75, 37};
+}
 
 // Signed: the dashboard can arrive (stamped with millis()) a moment after this loop's
 // `now` was taken; unsigned, that reads as 49 days old and the screen blinks "no data".
@@ -738,24 +885,35 @@ static void drawHeader(const NodeState& s, uint32_t now) {
   char gps[12] = "";
   const bool locked = s.gps >= GPS_FIX_2D;
   if (s.gps) snprintf(gps, sizeof(gps), locked ? "GPS %u" : "GPS --", s.gps_sats);
-  if (dashFresh(now))
+  if (dashFresh(now) && portrait())   // narrow: no deployment word (it's in SETTINGS)
+    snprintf(right, sizeof(right), "%u/%u  ", dash_.nodes_online + 1u, dash_.nodes_total + 1u);
+  else if (dashFresh(now))
     // Boards in the cluster, the master included (the master counts only its nodes)
     snprintf(right, sizeof(right), s.gps ? "%s  %u/%u  " : "%s  %u/%u boards  ", dep, dash_.nodes_online + 1u, dash_.nodes_total + 1u);
   else right[0] = '\0';
   char key[64];
   snprintf(key, sizeof(key), "%s|%s|%s", right, gps, bs);
+  // The bar and logo are drawn when the screen is; after that only the text on the right,
+  // over itself (GPS satellites and battery change often: clearing the bar made it blink)
+  static int16_t leftShown = 0;
+  const bool full = partHash_[P_HEADER] == 0;
   if (!changed(P_HEADER, key)) return;
-  tft->fillRect(0, 0, W, 22, PANEL);
-  drawLogo(4, 2, false, panelRgb_);
-  // Right to left: power, GPS (green when locked), deployment and nodes
+  if (full) {
+    tft->fillRect(0, 0, W, 22, PANEL);
+    drawLogo(4, 2, false, panelRgb_);
+    leftShown = W;
+  }
+  // Right to left, touching: power, GPS (green when locked), deployment and nodes
+  char g2[16] = "";
+  if (gps[0]) snprintf(g2, sizeof(g2), "%s  ", gps);
   int16_t x = W - 6 - (int16_t)strlen(bs) * 6;
   text(x, 8, 1, MUTED, PANEL, bs);
-  if (gps[0]) {
-    x -= (int16_t)(strlen(gps) + 2) * 6;
-    text(x, 8, 1, locked ? OK : WARN, PANEL, gps);
-  }
+  x -= (int16_t)strlen(g2) * 6;
+  if (g2[0]) text(x, 8, 1, locked ? OK : WARN, PANEL, g2);
   x -= (int16_t)strlen(right) * 6;
   text(x, 8, 1, MUTED, PANEL, right);
+  if (x > leftShown) tft->fillRect(leftShown, 6, x - leftShown, 12, PANEL);   // what the old, longer text left
+  leftShown = x;
 }
 
 static void drawBanner(uint32_t now) {
@@ -767,68 +925,116 @@ static void drawBanner(uint32_t now) {
   char age[16];
   if (a.age_s < 60) snprintf(age, sizeof(age), "%us ago", a.age_s);
   else snprintf(age, sizeof(age), "%um ago", a.age_s / 60);
-  if (show) snprintf(key, sizeof(key), "A%u|%u|%s|%s", a.seq, a.level, a.text, age);
-  else if (dashFresh(now)) snprintf(key, sizeof(key), "C%u", dash_.devices_now);
+  // The banner's frame and big text are drawn only when the alert itself changes; the
+  // parts that tick every second (age, device count) are redrawn in place, padded so a
+  // shorter value covers a longer one. Clearing the whole banner each second made it
+  // flicker (badly on the V8, whose redraw is slower).
+  if (show) snprintf(key, sizeof(key), "A%u|%u|%s", a.seq, a.level, a.text);
+  else if (dashFresh(now)) snprintf(key, sizeof(key), "C");
   else snprintf(key, sizeof(key), "W");
-  if (!changed(P_BANNER, key)) return;
+  const bool full = changed(P_BANNER, key);
   if (show) {
     const uint16_t fill = a.level >= 2 ? CRIT : PANEL, fg = a.level >= 2 ? WHITE : WARN;
-    tft->fillRect(0, 24, W, 32, fill);
-    if (a.level < 2) tft->drawRect(0, 24, W, 32, WARN);
+    if (full) {
+      tft->fillRect(0, 24, W, 32, fill);
+      if (a.level < 2) tft->drawRect(0, 24, W, 32, WARN);
+      textRight(W - 6, 27, 1, fg, fill, "tap to clear");
+      text(6, 38, 2, fg, fill, fit(a.text, (W - 12) / 12));
+    }
+    static char lastTop[40] = "";
     char top[40];
-    snprintf(top, sizeof(top), "%s  %s  %s", a.level >= 2 ? "ALERT" : "NOTICE", kCatShort[a.category < CAT_COUNT ? a.category : 0], age);
-    text(6, 27, 1, fg, fill, top);
-    textRight(W - 6, 27, 1, fg, fill, "tap to clear");
-    text(6, 38, 2, fg, fill, fit(a.text, 25));
+    snprintf(top, sizeof(top), "%s  %s  %-8s", a.level >= 2 ? "ALERT" : "NOTICE", kCatShort[a.category < CAT_COUNT ? a.category : 0], age);
+    if (full || strcmp(top, lastTop) != 0) {
+      snprintf(lastTop, sizeof(lastTop), "%s", top);
+      text(6, 27, 1, fg, fill, top);
+    }
   } else if (dashFresh(now)) {
-    tft->fillRect(0, 24, W, 32, BG);
-    text(6, 32, 2, OK, BG, "Scanning");
-    char b[32];
-    snprintf(b, sizeof(b), "%u devices now", dash_.devices_now);
-    textRight(W - 6, 36, 1, MUTED, BG, b);
-  } else {
+    if (full) {
+      tft->fillRect(0, 24, W, 32, BG);
+      text(6, 32, 2, OK, BG, "Scanning");
+    }
+    static uint16_t lastCount = 0xFFFF;
+    if (full || dash_.devices_now != lastCount) {
+      lastCount = dash_.devices_now;
+      char b[32];
+      snprintf(b, sizeof(b), "%5u devices now", dash_.devices_now);
+      textRight(W - 6, 36, 1, MUTED, BG, b);
+    }
+  } else if (full) {
     tft->fillRect(0, 24, W, 32, BG);
   }
 }
+
+// A tile turns its category on/off with two taps (the first arms it for 3 s): one stray
+// touch (a sleeve, a phantom reading while the board starts) changed what the whole
+// cluster scans.
+static int8_t armTile_ = -1;
+static uint32_t armMs_ = 0;
+static bool tileArmed(uint8_t i, uint32_t now) { return armTile_ == (int8_t)i && now - armMs_ < 3000; }
 
 static void drawTiles(uint32_t now) {
   for (uint8_t i = 0; i < 8; ++i) {
     const uint8_t c = kTileCats[i];
     const bool on = catOn(c);
     const uint8_t n = dash_.now[c];
+    const bool armed = tileArmed(i, now);
+    // The tile is redrawn whole when it turns on/off, is armed, or goes from none to some;
+    // a count that just changes (3 -> 4) is drawn over itself (padded). Clearing the tile on
+    // every count change made the dashboard flicker.
     char key[24];
-    snprintf(key, sizeof(key), "%u|%u|%u", on, n, dashFresh(now));
-    if (!changed((Part)(P_TILE0 + i), key)) continue;
+    snprintf(key, sizeof(key), "%u|%u|%u|%u", on, n ? 1 : 0, dashFresh(now), armed);
+    static uint8_t shownN[8];
     const Button b = tileBtn(i);
     const uint16_t fill = on ? PANEL : BG;
+    if (!changed((Part)(P_TILE0 + i), key)) {
+      if (on && !armed && n != shownN[i]) {
+        // padded only as wide as the old number, so it stays clear of the icon
+        const int w = n != shownN[i] ? (shownN[i] >= 100 ? 3 : shownN[i] >= 10 ? 2 : 1) : 1;
+        shownN[i] = n;
+        char v[8];
+        snprintf(v, sizeof(v), "%-*u", w, n);
+        text(b.x + 5, b.y + 17, 2, n ? TEXT : MUTED, fill, v);
+      }
+      continue;
+    }
+    shownN[i] = n;
     tft->fillRoundRect(b.x, b.y, b.w, b.h, 5, fill);
-    tft->drawRoundRect(b.x, b.y, b.w, b.h, 5, on ? (n ? catColor[c] : LINE) : DIM);
+    tft->drawRoundRect(b.x, b.y, b.w, b.h, 5, armed ? WARN : on ? (n ? catColor[c] : LINE) : DIM);
     text(b.x + 5, b.y + 5, 1, on ? catColor[c] : DIM, fill, kCatShort[c]);
     drawIcon(b.x + b.w - 17, b.y + b.h - 17, i, on ? (n ? catColor[c] : MUTED) : DIM);
     char v[8];
-    if (!on) snprintf(v, sizeof(v), "OFF");
+    if (armed) snprintf(v, sizeof(v), "%s", on ? "OFF?" : "ON?");
+    else if (!on) snprintf(v, sizeof(v), "OFF");
     else snprintf(v, sizeof(v), "%u", n);
-    text(b.x + 5, b.y + 17, 2, !on ? DIM : n ? TEXT : MUTED, fill, v);
+    text(b.x + 5, b.y + 17, 2, armed ? WARN : !on ? DIM : n ? TEXT : MUTED, fill, v);
   }
 }
 
 static void drawList(uint32_t now) {
+  const int16_t top = portrait() ? 221 : 141;   // below the tiles
   if (changed(P_LISTHEAD, dash_.n_threats ? "L" : "E")) {
-    tft->fillRect(0, 141, W, 10, BG);
-    text(6, 142, 1, MUTED, BG, "CLOSEST");
-    textRight(W - 6, 142, 1, MUTED, BG, "dBm");
+    tft->fillRect(0, top, W, 10, BG);
+    text(6, top + 1, 1, MUTED, BG, "CLOSEST");
+    textRight(W - 6, top + 1, 1, MUTED, BG, "dBm");
   }
+  // A row is cleared and drawn whole only when its device changes; the signal (it moves
+  // every second) is redrawn in place. Clearing the row each second made the list flicker.
+  static int16_t lastRssi[4] = {0, 0, 0, 0};
   for (uint8_t i = 0; i < 4; ++i) {   // 4 fit above the tab bar
-    const int16_t y = 153 + i * 15;
+    const int16_t y = top + 12 + i * 15;
     char key[64];
     if (i < dash_.n_threats) {
       const DashThreat& t = dash_.threats[i];
-      snprintf(key, sizeof(key), "%u|%d|%u|%s", t.category, t.rssi, t.flags, t.text);
+      snprintf(key, sizeof(key), "%u|%u|%s", t.category, t.flags, t.text);
     } else {
       snprintf(key, sizeof(key), "-%u", i == 0 && dash_.n_threats == 0);
     }
-    if (!changed((Part)(P_ROW0 + i), key)) continue;
-    tft->fillRect(0, y, W, 14, BG);
+    const bool full = changed((Part)(P_ROW0 + i), key);
+    if (!full) {
+      if (i >= dash_.n_threats || dash_.threats[i].rssi == lastRssi[i]) continue;
+    } else {
+      tft->fillRect(0, y, W, 14, BG);
+    }
     if (i >= dash_.n_threats) {
       if (i == 0) text(12, y + 3, 1, MUTED, BG, "Scanning: nothing flagged nearby");
       continue;
@@ -836,17 +1042,21 @@ static void drawList(uint32_t now) {
     const DashThreat& t = dash_.threats[i];
     const uint8_t c = t.category < CAT_COUNT ? t.category : 0;
     const bool quiet = t.flags & DT_QUIET;
+    lastRssi[i] = t.rssi;
+    if (full) {
     tft->fillRect(4, y + 2, 3, 10, catColor[c]);
     text(12, y + 3, 1, quiet ? DIM : catColor[c], BG, kCatShort[c]);
     const bool fol = t.flags & DT_FOLLOWING;
-    text(66, y + 3, 1, quiet ? MUTED : TEXT, BG, fit(t.text, fol ? 23 : 34));
+    const uint8_t cols = (uint8_t)((W - 66 - 50) / 6);
+    text(66, y + 3, 1, quiet ? MUTED : TEXT, BG, fit(t.text, fol ? cols - 11 : cols));
     if (fol) {
-      tft->fillRoundRect(206, y + 1, 44, 12, 3, CRIT);
-      text(210, y + 3, 1, WHITE, CRIT, "FOLLOW");
+      tft->fillRoundRect(W - 114, y + 1, 44, 12, 3, CRIT);
+      text(W - 110, y + 3, 1, WHITE, CRIT, "FOLLOW");
     }
-    // signal: number + 4-step bar
+    }
+    // signal: number (padded, so a shorter one covers a longer) + 4-step bar, drawn over itself
     char r[8];
-    snprintf(r, sizeof(r), "%d", t.rssi);
+    snprintf(r, sizeof(r), "%4d", t.rssi);
     textRight(W - 22, y + 3, 1, quiet ? DIM : MUTED, BG, r);
     const int bars = t.rssi >= -55 ? 4 : t.rssi >= -67 ? 3 : t.rssi >= -79 ? 2 : 1;
     for (int k = 0; k < 4; ++k)
@@ -859,45 +1069,53 @@ static void drawList(uint32_t now) {
 static void drawBody(const NodeState& s, uint32_t now) {
   char key[48];
   const uint8_t state = s.unpaired ? (s.pair_offer ? 4 : 3) : !s.paired ? 0 : !dashFresh(now) ? 1 : 2;
-  snprintf(key, sizeof(key), "%u|%04X|%u|%lu", state, s.master_id, state >= 3 ? 0u : (unsigned)((now / 1000) % 4),
-           (unsigned long)(state == 4 ? s.pair_code : 0));
+  snprintf(key, sizeof(key), "%u|%04X|%lu", state, s.master_id, (unsigned long)(state == 4 ? s.pair_code : 0));
   if (state == 2) { partHash_[P_BODY] = 0; return; }
-  if (!changed(P_BODY, key)) return;
+  if (!changed(P_BODY, key)) {
+    // "Looking for master...": only the dots move, drawn over themselves (padded)
+    static uint8_t dotsShown = 255;
+    const uint8_t d = (uint8_t)((now / 1000) % 4);
+    if (state == 0 && d != dotsShown) {
+      dotsShown = d;
+      static const char* dts[4] = {"", ".", "..", "..."};
+      char b2[48];
+      snprintf(b2, sizeof(b2), "Looking for master%-3s", dts[d]);
+      textCenterFit(100, 2, WARN, b2);
+    }
+    return;
+  }
   tft->fillRect(0, 24, W, kTabY - 24, BG);
   static const char* dots[4] = {"", ".", "..", "..."};
   char b[48];
   if (state == 3) {
     textCenter(W / 2, 40, 2, WARN, BG, "NOT PAIRED YET");
-    text(14, 72, 1, TEXT, BG, "1. On the master's web page, open CLUSTER");
-    text(14, 86, 1, TEXT, BG, "   and press PAIR A NODE.");
-    text(14, 104, 1, TEXT, BG, "2. Hold this board within arm's reach");
-    text(14, 118, 1, TEXT, BG, "   of the master.");
-    text(14, 136, 1, TEXT, BG, "3. A code appears here and on the page.");
-    text(14, 150, 1, TEXT, BG, "   Same code? Press ACCEPT on the page.");
-    textCenter(W / 2, 182, 1, MUTED, BG, "This board waits here until it's paired.");
+    const uint8_t c = colsFrom(14, 8);
+    int16_t y = wrap(14, 72, c, TEXT, "1. On the master (web page CLUSTER > PAIR A NODE, or its screen), open pairing.") + 6;
+    y = wrap(14, y, c, TEXT, "2. Hold this board within arm's reach of the master.") + 6;
+    y = wrap(14, y, c, TEXT, "3. A code appears here and on the master. Same code? Press ACCEPT there.") + 10;
+    wrap(14, y, c, MUTED, "This board waits here until it's paired.");
     return;
   }
   if (state == 4) {
     snprintf(b, sizeof(b), "Master %04X wants to pair. Its code:", s.pair_master);
-    textCenter(W / 2, 44, 1, TEXT, BG, b);
+    textCenterFit(44, 1, TEXT, b);
     char code[8];
     snprintf(code, sizeof(code), "%03lu %03lu", (unsigned long)(s.pair_code / 1000 % 1000), (unsigned long)(s.pair_code % 1000));
     textCenter(W / 2, 74, 5, ACCENT, BG, code);
-    textCenter(W / 2, 130, 1, TEXT, BG, "Does the master's page show the same code?");
-    textCenter(W / 2, 146, 1, OK, BG, "Yes: press ACCEPT there.");
-    textCenter(W / 2, 162, 1, CRIT, BG, "No: press IGNORE. Someone else may be pairing.");
+    const uint8_t c = colsFrom(14, 8);
+    int16_t y = wrap(14, 130, c, TEXT, "Does the master show the same code?") + 4;
+    y = wrap(14, y, c, OK, "Yes: press ACCEPT there.") + 4;
+    wrap(14, y, c, CRIT, "No: press IGNORE. Someone else may be pairing.");
     return;
   }
   if (state == 0) {
     snprintf(b, sizeof(b), "Looking for master%-3s", dots[(now / 1000) % 4]);
-    textCenter(W / 2, 100, 2, WARN, BG, b);
-    textCenter(W / 2, 130, 1, MUTED, BG, "Power up the master nearby (same cluster key).");
-    textCenter(W / 2, 144, 1, MUTED, BG, "This board scans Classic Bluetooth meanwhile.");
+    textCenterFit(100, 2, WARN, b);
+    wrap(14, 130, colsFrom(14, 8), MUTED, "Power up the master nearby (same cluster key). This board scans Classic Bluetooth meanwhile.");
   } else {
-    snprintf(b, sizeof(b), "Connected to master %04X", s.master_id);
-    textCenter(W / 2, 100, 2, TEXT, BG, b);
-    textCenter(W / 2, 130, 1, MUTED, BG, "Waiting for dashboard data. If this stays,");
-    textCenter(W / 2, 144, 1, MUTED, BG, "update the master's firmware.");
+    snprintf(b, sizeof(b), s.master_id == s.my_id ? "Master %04X" : "Connected to master %04X", s.master_id);
+    textCenterFit(100, 2, TEXT, b);
+    wrap(14, 130, colsFrom(14, 8), MUTED, "Waiting for dashboard data. If this stays, update the master's firmware.");
   }
 }
 
@@ -930,7 +1148,8 @@ static void drawDash(const NodeState& s, uint32_t now) {
 
 static const char* const kTabNames[4] = {"DASH", "DEVICES", "EVENTS", "CLUSTER"};
 static const Screen kTabScreens[4] = {S_DASH, S_DEVICES, S_EVENTS, S_NODES};
-static Button tabBtn(uint8_t i) { return Button{(int16_t)(i * 80), kTabY, 80, (int16_t)(H - kTabY)}; }
+static Button tabBtn(uint8_t i) { return Button{(int16_t)(i * (W / 4)), kTabY, (int16_t)(W / 4), (int16_t)(H - kTabY)}; }
+static uint8_t tabAt(int16_t x) { const int16_t i = x / (W / 4); return (uint8_t)(i < 0 ? 0 : i > 3 ? 3 : i); }
 
 static void drawTabs() {
   const Screen cur = screen_ == S_DETAIL ? S_DEVICES : screen_;
@@ -949,9 +1168,9 @@ static void drawTabs() {
 }
 
 // Paging column on the right of DEVICES / EVENTS / CLUSTER
-static const Button kPgUp{280, 24, 40, 94};
-static const Button kPgDown{280, 120, 40, 94};
-static constexpr int16_t kListW = 276;
+static Button kPgUp{280, 24, 40, 94};
+static Button kPgDown{280, 120, 40, 94};
+static int16_t kListW = 276;
 static void drawPager(uint16_t offset, uint16_t per, uint16_t total) {
   char key[24];
   snprintf(key, sizeof(key), "%u|%u|%u", offset, per, total);
@@ -968,13 +1187,56 @@ static void drawPager(uint16_t offset, uint16_t per, uint16_t total) {
   }
 }
 
+// A list row drawn off-screen, then sent to the panel in one go (V8, which has PSRAM): a
+// row that clears and redraws in place flickers every time its numbers move. Elsewhere it
+// draws straight to the panel, as before.
+#if defined(SS_V8) && !defined(SS_CYD_PREVIEW)
+// Its pixels live in PSRAM: a plain canvas mallocs ~23 KB, which landed in internal RAM
+// (the master's free-memory low point fell from 43 KB to 28 KB).
+struct PsramCanvas : public GFXcanvas16 {
+  PsramCanvas(uint16_t w, uint16_t h) : GFXcanvas16(w, h, false) {
+    buffer = (uint16_t*)heap_caps_calloc((size_t)w * h, 2, MALLOC_CAP_SPIRAM);
+  }
+  ~PsramCanvas() { if (buffer) heap_caps_free(buffer); buffer = nullptr; }
+};
+static PsramCanvas* rowCanvas_ = nullptr;
+#endif
+struct RowDraw {
+  int16_t y, screenY, h;
+  bool off = false;
+  RowDraw(int16_t sy, int16_t rh) : y(sy), screenY(sy), h(rh) {
+#if defined(SS_V8) && !defined(SS_CYD_PREVIEW)
+    if (rowCanvas_ && (rowCanvas_->width() != kListW || rowCanvas_->height() < rh)) { delete rowCanvas_; rowCanvas_ = nullptr; }
+    if (!rowCanvas_) {
+      rowCanvas_ = new PsramCanvas(kListW, 52);   // the tallest row: EVENTS in portrait (50)
+      if (!rowCanvas_->getBuffer()) { delete rowCanvas_; rowCanvas_ = nullptr; }
+      else { rowCanvas_->setTextWrap(false); rowCanvas_->cp437(true); }
+    }
+    if (rowCanvas_) { tft = rowCanvas_; y = 0; off = true; }
+#endif
+  }
+  ~RowDraw() {
+#if defined(SS_V8) && !defined(SS_CYD_PREVIEW)
+    if (off) { tft = lcd_; lcd_->drawRGBBitmap(0, screenY, rowCanvas_->getBuffer(), rowCanvas_->width(), h); }
+#endif
+  }
+};
+
 static void drawTitle(const char* left, const char* right) {
-  char key[80];
-  snprintf(key, sizeof(key), "%s|%s", left, right);
-  if (!changed(P_TITLE, key)) return;
-  tft->fillRect(0, 24, kListW, 13, BG);
-  text(6, 26, 1, ACCENT, BG, left);
-  textRight(kListW - 4, 26, 1, MUTED, BG, right);
+  // The strip is cleared when the title changes; the count on the right ("1-6 of 42") is
+  // drawn over itself, padded, as it moves
+  static char rightShown[24] = "";
+  const bool full = changed(P_TITLE, left);
+  if (full) {
+    tft->fillRect(0, 24, kListW, 13, BG);
+    text(6, 26, 1, ACCENT, BG, left);
+    rightShown[0] = 0;
+  }
+  if (!full && strcmp(right, rightShown) == 0) return;
+  char r[24];
+  snprintf(r, sizeof(r), "%16s", right);
+  textRight(kListW - 4, 26, 1, MUTED, BG, r);
+  snprintf(rightShown, sizeof(rightShown), "%s", right);
 }
 
 // Status line for screens waiting on the master
@@ -1008,7 +1270,8 @@ static void signalBars(int16_t x, int16_t y, int8_t rssi, bool dim) {
 }
 
 // DEVICES: 6 rows, two lines each; tap one for details
-static constexpr int16_t kRowY = 38, kRowH = 29;
+static constexpr int16_t kRowY = 38;
+static int16_t kRowH = 29;   // 42 in portrait: three lines a row
 static void drawDevices(const NodeState& s, uint32_t now) {
   char l[40], r[24];
   snprintf(l, sizeof(l), "DEVICES");
@@ -1018,7 +1281,7 @@ static void drawDevices(const NodeState& s, uint32_t now) {
   drawPager(devs_.offset, kDashRows, viewMs_ ? devs_.total : 0);
   if (!viewReady(now, s)) return;
   for (uint8_t i = 0; i < kDashRows; ++i) {
-    const int16_t y = kRowY + i * kRowH;
+    const int16_t rowY = kRowY + i * kRowH;
     char key[72];
     if (i < devs_.n) {
       const DashDevRow& d = devs_.rows[i];
@@ -1028,25 +1291,38 @@ static void drawDevices(const NodeState& s, uint32_t now) {
       snprintf(key, sizeof(key), "-%u", i == 0 && devs_.n == 0);
     }
     if (!changed((Part)(P_LINE0 + i), key)) continue;
+    RowDraw rd(rowY, kRowH);
+    const int16_t y = rd.y;
     tft->fillRect(0, y, kListW, kRowH, BG);
     if (i >= devs_.n) {
-      if (i == 0) textCenter(kListW / 2, y + 40, 1, MUTED, BG, "Nothing heard in the categories that are on");
+      if (i == 0) wrap(10, y + 30, (uint8_t)((kListW - 20) / 6), MUTED, "Nothing heard in the categories that are on");
       continue;
     }
     const DashDevRow& d = devs_.rows[i];
     const uint8_t c = d.category < CAT_COUNT ? d.category : 0;
     const bool quiet = d.age_s > 10;
     tft->fillRect(2, y + 3, 3, kRowH - 6, catColor[c]);
-    text(9, y + 4, 1, quiet ? DIM : catColor[c], BG, kCatShort[c]);
-    text(63, y + 4, 1, quiet ? MUTED : TEXT, BG, fit(d.text, 35));
     char b[48], age[12];
     fmtAge(age, sizeof(age), d.age_s);
     snprintf(b, sizeof(b), "%d dBm  %s ago  %u%%  %s", d.rssi, d.age_s >= 255 ? ">4m" : age, d.conf, radioName(d.radio));
-    text(63, y + 16, 1, quiet ? DIM : MUTED, BG, b);
-    signalBars(9, y + 14, d.rssi, quiet);
-    if (d.flags & DR_FOLLOWING) {
-      tft->fillRoundRect(kListW - 48, y + 14, 44, 12, 3, CRIT);
-      text(kListW - 44, y + 16, 1, WHITE, CRIT, "FOLLOW");
+    if (portrait()) {   // three lines: category (and FOLLOW), what it is, the numbers
+      text(9, y + 3, 1, quiet ? DIM : catColor[c], BG, kCatShort[c]);
+      signalBars(kListW - 18, y + 1, d.rssi, quiet);
+      text(9, y + 15, 1, quiet ? MUTED : TEXT, BG, fit(d.text, (kListW - 12) / 6));
+      text(9, y + 27, 1, quiet ? DIM : MUTED, BG, fit(b, (kListW - 12) / 6));
+      if (d.flags & DR_FOLLOWING) {
+        tft->fillRoundRect(kListW - 70, y + 1, 44, 12, 3, CRIT);
+        text(kListW - 66, y + 3, 1, WHITE, CRIT, "FOLLOW");
+      }
+    } else {
+      text(9, y + 4, 1, quiet ? DIM : catColor[c], BG, kCatShort[c]);
+      text(63, y + 4, 1, quiet ? MUTED : TEXT, BG, fit(d.text, 35));
+      text(63, y + 16, 1, quiet ? DIM : MUTED, BG, b);
+      signalBars(9, y + 14, d.rssi, quiet);
+      if (d.flags & DR_FOLLOWING) {
+        tft->fillRoundRect(kListW - 48, y + 14, 44, 12, 3, CRIT);
+        text(kListW - 44, y + 16, 1, WHITE, CRIT, "FOLLOW");
+      }
     }
     if (i + 1 < kDashRows) tft->drawFastHLine(9, y + kRowH - 1, kListW - 12, PANEL);
   }
@@ -1064,6 +1340,19 @@ static const char* makerName(uint16_t co) {
 }
 
 static const Button kBack{0, 24, 70, 26};
+// RING on a tracker's detail page (top right, where its category is shown otherwise)
+static Button ringBtn() { return Button{(int16_t)(W - 74), 24, 70, 26}; }
+// ASK beside it: the master connects and reads the device's name, maker, model, battery
+static Button askBtn() { return Button{(int16_t)(W - 148), 24, 70, 26}; }
+static uint32_t ringAskedMs_ = 0;   // when RING was tapped (the button says ASKED for a few seconds)
+static uint32_t askTapMs_ = 0;      // when ASK was tapped (ASKING until the answer shows)
+static bool isTracker(const DashDetail& d) { return d.found && d.radio == 2 && d.category == CAT_TRACKER; }
+// A tracker that says it's near its owner won't ring for a stranger: its RING is greyed out
+static bool ringable(const DashDetail& d) { return isTracker(d) && !(d.flags & DR_NEAR_OWNER); }
+static bool askable(const DashDetail& d) { return d.found && d.radio == 2; }   // Bluetooth LE
+static bool askBusy(const DashDetail& d, uint32_t now) {
+  return d.ask == AS_ASKING || (askTapMs_ && now - askTapMs_ < 2500 && d.ask != AS_ANSWERED && d.ask != AS_NO_ANSWER);
+}
 static void drawDetail(const NodeState& s, uint32_t now) {
   if (changed(P_TITLE, "detail")) {
     tft->fillRect(0, 24, W, 28, BG);
@@ -1077,56 +1366,111 @@ static void drawDetail(const NodeState& s, uint32_t now) {
     return;
   }
   const DashDetail& d = detail_;
-  char key[96];
-  snprintf(key, sizeof(key), "%lu|%u|%d|%d|%lu|%lu|%u|%u", (unsigned long)d.id, d.found, d.rssi, d.rssi_max,
-           (unsigned long)(d.age_s / 2), (unsigned long)d.hits, d.conf, d.places);
-  if (!changed(P_LINE0, key)) return;
-  tft->fillRect(0, 54, W, kTabY - 54, BG);
-  if (!d.found) {
-    textCenter(W / 2, 110, 1, MUTED, BG, "This device has dropped off the list.");
-    return;
-  }
-  const uint8_t c = d.category < CAT_COUNT ? d.category : 0;
-  textRight(W - 6, 31, 1, catColor[c], BG, kCatShort[c]);
-  text(6, 56, 2, TEXT, BG, fit(d.name[0] ? d.name : d.sig, 26));
-  int16_t y = 78;
-  char b[64], a[18];
-  auto row = [&](const char* label, const char* value, uint16_t color) {
-    text(6, y, 1, MUTED, BG, label);
-    text(84, y, 1, color, BG, fit(value, 39));
-    y += 13;
+  // The rows, then: the whole body is cleared and drawn when the device or the layout
+  // changes; when only the numbers move (signal, age, hits) each value is drawn over
+  // itself, padded to the line. Clearing the body every 2 s made it flash.
+  struct Row { const char* label; char value[96]; uint16_t color; };
+  Row rows[16];
+  uint8_t nr = 0;
+  auto add = [&](const char* label, uint16_t color) -> char* {
+    if (nr >= 16) return nullptr;
+    rows[nr].label = label; rows[nr].color = color; rows[nr].value[0] = 0;
+    return rows[nr++].value;
   };
-  if (d.name[0]) row("What", d.sig, TEXT);
+  char a[18];
+  char* v;
+  if (d.name[0] && (v = add("What", TEXT))) snprintf(v, 64, "%s", d.sig);
   formatMac(d.addr, a);
-  snprintf(b, sizeof(b), "%s  %s", a, (d.flags & DR_RANDOM) ? "random" : "fixed");
-  row("Address", b, TEXT);
-  if (d.company != 0xFFFF) {
+  if ((v = add("Address", TEXT))) snprintf(v, 64, "%s  %s", a, (d.flags & DR_RANDOM) ? "random" : "fixed");
+  if (d.company != 0xFFFF && (v = add("Maker", TEXT))) {
     const char* m = makerName(d.company);
-    if (m) snprintf(b, sizeof(b), "%s", m); else snprintf(b, sizeof(b), "company 0x%04X", d.company);
-    row("Maker", b, TEXT);
+    if (m) snprintf(v, 64, "%s", m); else snprintf(v, 64, "company 0x%04X", d.company);
   }
-  snprintf(b, sizeof(b), "%d dBm now, %d peak", d.rssi, d.rssi_max);
-  row("Signal", b, TEXT);
-  snprintf(b, sizeof(b), "%u%%%s", d.conf, (d.flags & DR_STRONG) ? ", strong match" : "");
-  row("Confidence", b, d.conf >= 75 ? WARN : TEXT);
+  if ((v = add("Signal", TEXT))) snprintf(v, 64, "%d dBm now, %d peak", d.rssi, d.rssi_max);
+  if ((v = add("Confidence", d.conf >= 75 ? WARN : TEXT))) snprintf(v, 64, "%u%%%s", d.conf, (d.flags & DR_STRONG) ? ", strong match" : "");
+  if ((d.flags & DR_SEPARATED) && (v = add("Owner", CRIT))) snprintf(v, 64, "AWAY from its owner: can ring");
+  if ((d.flags & DR_NEAR_OWNER) && (v = add("Owner", TEXT))) snprintf(v, 64, "near its owner, won't ring");
   char a1[12], a2[12];
   fmtAge(a1, sizeof(a1), d.age_s);
   fmtAge(a2, sizeof(a2), d.first_s);
-  snprintf(b, sizeof(b), "%s ago, first %s ago, %lu hits", a1, a2, (unsigned long)d.hits);
-  row("Seen", b, TEXT);
-  if (d.channel) snprintf(b, sizeof(b), "%s, channel %u", radioName(d.radio), d.channel);
-  else snprintf(b, sizeof(b), "%s", radioName(d.radio));
-  row("Radio", b, TEXT);
-  if (d.rotations) { snprintf(b, sizeof(b), "%u (stitched by fingerprint)", d.rotations); row("Addr changes", b, TEXT); }
-  if (d.places > 1 || (d.flags & DR_FOLLOWING)) {
-    snprintf(b, sizeof(b), "%u places%s", d.places, (d.flags & DR_FOLLOWING) ? ", FOLLOWING" : "");
-    row("With you", b, (d.flags & DR_FOLLOWING) ? CRIT : TEXT);
+  if ((v = add("Seen", TEXT))) snprintf(v, 64, "%s ago, first %s ago, %lu hits", a1, a2, (unsigned long)d.hits);
+  if ((v = add("Radio", TEXT))) {
+    if (d.channel) snprintf(v, 64, "%s, channel %u", radioName(d.radio), d.channel);
+    else snprintf(v, 64, "%s", radioName(d.radio));
   }
-  if (d.flags & DR_SPOOFED) row("Note", "part of a BLE spam burst", WARN);
+  if (d.rotations && (v = add("Addr changes", TEXT))) snprintf(v, 64, "%u (stitched by fingerprint)", d.rotations);
+  if ((d.places > 1 || (d.flags & DR_FOLLOWING)) && (v = add("With you", (d.flags & DR_FOLLOWING) ? CRIT : TEXT)))
+    snprintf(v, 64, "%u places%s", d.places, (d.flags & DR_FOLLOWING) ? ", FOLLOWING" : "");
+  if ((d.flags & DR_SPOOFED) && (v = add("Note", WARN))) snprintf(v, 64, "part of a BLE spam burst");
+  // ASK's answer (the master connected and read what the device says about itself)
+  if (askBusy(d, now) && (v = add("Asked", MUTED))) snprintf(v, 64, "connecting...");
+  else if (d.ask == AS_NO_ANSWER && (v = add("Asked", MUTED))) snprintf(v, 64, "no answer (out of range, or it won't connect)");
+  else if (d.ask == AS_BUSY && (v = add("Asked", MUTED))) snprintf(v, 64, "busy with another connection, try again");
+  else if (d.ask == AS_ANSWERED && (v = add("Asked", OK))) {
+    // one row, so it fits under the rest: "Acme, Tag X, fw 1.2, battery 80%, 4 services"
+    int n = 0;
+    auto part = [&](const char* fmt, const char* s1, unsigned u) {
+      if (n >= 94) return;
+      if (n) n += snprintf(v + n, 96 - n, ", ");
+      if (n < 94) n += s1 ? snprintf(v + n, 96 - n, fmt, s1) : snprintf(v + n, 96 - n, fmt, u);
+    };
+    if (d.ask_maker[0]) part("%s", d.ask_maker, 0);
+    if (d.ask_model[0]) part("%s", d.ask_model, 0);
+    if (d.ask_fw[0]) part("fw %s", d.ask_fw, 0);
+    if (d.ask_batt <= 100) part("battery %u%%", nullptr, d.ask_batt);
+    if (d.ask_svcs) part("%u services", nullptr, d.ask_svcs);
+    if (!n) snprintf(v, 96, "it answered, but told nothing more%s", d.name[0] ? " than its name" : "");
+  }
+  const int16_t vx = 84;
+  // Layout: which rows, how many lines each, their colors, the device and its name
+  char lay[128];
+  int o = snprintf(lay, sizeof(lay), "%lu|%u|%u|%u%u%u|%s|", (unsigned long)d.id, d.found, d.category,
+                   (unsigned)(now - ringAskedMs_ < 8000), (unsigned)askBusy(d, now), (unsigned)ringable(d), d.name);
+  wrapDry_ = true;
+  for (uint8_t r = 0; r < nr && o < (int)sizeof(lay) - 6; ++r) {
+    const int16_t lines = wrap(vx, 0, colsFrom(vx), 0, rows[r].value, 11) / 11;
+    o += snprintf(lay + o, sizeof(lay) - o, "%c%d%c", rows[r].label[0], lines, rows[r].color == TEXT ? 't' : 'c');
+  }
+  wrapDry_ = false;
+  char vals[320];
+  o = 0;
+  for (uint8_t r = 0; r < nr && o < (int)sizeof(vals) - 2; ++r) o += snprintf(vals + o, sizeof(vals) - o, "%s|", rows[r].value);
+  const bool full = changed(P_LINE0, lay);
+  if (!full && !changed((Part)(P_LINE0 + 1), vals)) return;
+  if (full) {
+    partHash_[P_LINE0 + 1] = 0;
+    changed((Part)(P_LINE0 + 1), vals);
+    tft->fillRect(0, 54, W, kTabY - 54, BG);
+    if (!d.found) {
+      textCenter(W / 2, 110, 1, MUTED, BG, "This device has dropped off the list.");
+      return;
+    }
+    const uint8_t c = d.category < CAT_COUNT ? d.category : 0;
+    tft->fillRect(W - 80, 24, 80, 28, BG);
+    tft->fillRect(W - 152, 24, 152, 28, BG);
+    if (askable(d)) {
+      drawButton(askBtn(), askBusy(d, now) ? "ASKING" : "ASK", TEXT, PANEL, LINE);
+      if (ringable(d)) drawButton(ringBtn(), now - ringAskedMs_ < 8000 ? "ASKED" : "RING", BG, WARN, WARN);   // make it beep
+      else if (isTracker(d)) drawButton(ringBtn(), "RING", MUTED, BG, LINE);   // near its owner: it won't
+      else textRight(W - 6, 31, 1, catColor[c], BG, kCatShort[c]);
+    } else {
+      textRight(W - 6, 31, 1, catColor[c], BG, kCatShort[c]);
+    }
+    text(6, 56, 2, TEXT, BG, fit(d.name[0] ? d.name : d.sig, (W - 12) / 12));
+  }
+  if (!d.found) return;
+  int16_t y = 78;
+  wrapPad_ = !full;
+  for (uint8_t r = 0; r < nr; ++r) {
+    if (y > kTabY - 12) break;
+    if (full) text(6, y, 1, MUTED, BG, rows[r].label);
+    y = wrap(vx, y, colsFrom(vx), rows[r].color, rows[r].value, 11) + 2;   // long values go onto a second line
+  }
+  wrapPad_ = false;
 }
 
 // EVENTS: newest first, 5 per page
-static constexpr int16_t kEvH = 35;
+static int16_t kEvH = 35;   // 50 in portrait
 static void drawEvents(const NodeState& s, uint32_t now) {
   char r[24];
   if (viewMs_ && events_.total) snprintf(r, sizeof(r), "%u-%u of %u", events_.offset + 1, events_.offset + events_.n, events_.total);
@@ -1134,16 +1478,31 @@ static void drawEvents(const NodeState& s, uint32_t now) {
   drawTitle("EVENTS", r);
   drawPager(events_.offset, kDashEvents, viewMs_ ? events_.total : 0);
   if (!viewReady(now, s)) return;
+  // A row is cleared and drawn whole only when its event changes; its age ("12s ago")
+  // is drawn over itself as it ticks. Clearing the row every 5 s made the list flicker.
+  static char lastAge[kDashEvents][14];
   for (uint8_t i = 0; i < kDashEvents; ++i) {
-    const int16_t y = kRowY + i * kEvH;
+    const int16_t rowY = kRowY + i * kEvH;
     char key[72];
     if (i < events_.n) {
       const DashEvent& e = events_.ev[i];
-      snprintf(key, sizeof(key), "%u|%lu|%s", e.level, (unsigned long)(e.age_s < 60 ? e.age_s / 5 : e.age_s / 60), e.text);
+      snprintf(key, sizeof(key), "%u|%u|%s", e.level, e.category, e.text);
     } else {
       snprintf(key, sizeof(key), "-%u", i == 0 && events_.n == 0);
     }
-    if (!changed((Part)(P_LINE0 + i), key)) continue;
+    if (!changed((Part)(P_LINE0 + i), key)) {
+      if (i >= events_.n) continue;
+      char ag[12], b2[14];
+      fmtAge(ag, sizeof(ag), events_.ev[i].age_s);
+      snprintf(b2, sizeof(b2), "%9s ago", ag);
+      if (strcmp(b2, lastAge[i]) != 0) {
+        snprintf(lastAge[i], sizeof(lastAge[i]), "%s", b2);
+        textRight(kListW - 4, rowY + 5, 1, MUTED, BG, b2);
+      }
+      continue;
+    }
+    RowDraw rd(rowY, kEvH);
+    const int16_t y = rd.y;
     tft->fillRect(0, y, kListW, kEvH, BG);
     if (i >= events_.n) {
       if (i == 0) textCenter(kListW / 2, y + 40, 1, MUTED, BG, "Nothing yet");
@@ -1156,10 +1515,21 @@ static void drawEvents(const NodeState& s, uint32_t now) {
     textCenter(29, y + 5, 1, BG, col, lv);
     char age[12], b[32];
     fmtAge(age, sizeof(age), e.age_s);
-    snprintf(b, sizeof(b), "%s ago", age);
+    snprintf(b, sizeof(b), "%9s ago", age);
+    snprintf(lastAge[i], sizeof(lastAge[i]), "%s", b);
     if (e.category && e.category < CAT_COUNT) text(58, y + 5, 1, catColor[e.category], BG, kCatShort[e.category]);
     textRight(kListW - 4, y + 5, 1, MUTED, BG, b);
-    text(6, y + 19, 1, e.level >= 1 ? TEXT : MUTED, BG, fit(e.text, 45));
+    if (portrait()) {   // the text gets two lines
+      const int16_t yy = y + 19;
+      const uint8_t cols = (uint8_t)((kListW - 12) / 6);
+      tft->fillRect(0, yy, kListW, 24, BG);
+      char t2[100];
+      snprintf(t2, sizeof(t2), "%s", plain(e.text));
+      if (strlen(t2) > (size_t)cols * 2) { t2[cols * 2 - 1] = '.'; t2[cols * 2] = 0; }
+      wrap(6, yy, cols, e.level >= 1 ? TEXT : MUTED, t2, 11);
+    } else {
+      text(6, y + 19, 1, e.level >= 1 ? TEXT : MUTED, BG, fit(e.text, 45));
+    }
     if (i + 1 < kDashEvents) tft->drawFastHLine(6, y + kEvH - 1, kListW - 10, PANEL);
   }
 }
@@ -1167,8 +1537,12 @@ static void drawEvents(const NodeState& s, uint32_t now) {
 // CLUSTER: the master, then every node
 static const char* hwShort(uint8_t hw) {
   switch (hw) { case 1: return "C5"; case 2: return "Marauder V8"; case 3: return "CYD"; case 4: return "SBC";
-    case 5: return "Heltec"; case 6: return "ESP32"; default: return "board"; }
+    case 5: return "Heltec"; case 6: return "ESP32"; case 7: return "T-Embed"; case 8: return "Stamp C5"; default: return "board"; }
 }
+static bool ledOnlyHw(uint8_t hw) { return hw == 1 || hw == 6 || hw == 8; }   // C5 DevKit, Classic, Stamp-C5
+static bool screenHw(uint8_t hw) { return hw == 3 || hw == 5 || hw == 7; }    // CYD, Heltec, T-Embed
+static uint16_t nodeSel_ = 0;   // CLUSTER: the node whose page is open (S_NODE)
+
 static void drawNodes(const NodeState& s, uint32_t now) {
   char r[24];
   if (viewMs_) {
@@ -1182,7 +1556,7 @@ static void drawNodes(const NodeState& s, uint32_t now) {
   drawPager(nodes_.offset, kDashNodes, viewMs_ ? nodes_.total : 0);
   if (!viewReady(now, s)) return;
   for (uint8_t i = 0; i < kDashNodes; ++i) {
-    const int16_t y = kRowY + i * kRowH;
+    const int16_t rowY = kRowY + i * kRowH;
     char key[96];
     if (i < nodes_.n) {
       const DashNode& n = nodes_.nodes[i];
@@ -1192,6 +1566,8 @@ static void drawNodes(const NodeState& s, uint32_t now) {
       snprintf(key, sizeof(key), "-");
     }
     if (!changed((Part)(P_LINE0 + i), key)) continue;
+    RowDraw rd(rowY, kRowH);
+    const int16_t y = rd.y;
     tft->fillRect(0, y, kListW, kRowH, BG);
     if (i >= nodes_.n) continue;
     const DashNode& n = nodes_.nodes[i];
@@ -1200,9 +1576,10 @@ static void drawNodes(const NodeState& s, uint32_t now) {
     char b[64];
     if (n.label[0]) snprintf(b, sizeof(b), "%04X %s", n.id, n.label);
     else snprintf(b, sizeof(b), "%04X %s", n.id, hwShort(n.hw));
-    text(6, y + 4, 1, me ? ACCENT : TEXT, BG, fit(b, 28));
-    const char* st = (n.flags & DN_MASTER) ? "MASTER" : !online ? "OFFLINE" : (n.flags & DN_ACK) ? (me ? "THIS ONE" : "ONLINE") : "GETTING ORDERS";
-    const uint16_t sc = !online ? CRIT : (n.flags & DN_MASTER) ? ACCENT : (n.flags & DN_ACK) ? OK : WARN;
+    text(6, y + 4, 1, me ? ACCENT : TEXT, BG, fit(b, portrait() ? 18 : 28));
+    const char* st = (n.flags & DN_MASTER) ? "MASTER" : !online ? "OFFLINE" : !(n.flags & DN_ACK) ? "GETTING ORDERS"
+                     : me ? "THIS ONE" : (n.scr & 3) == SS_STEALTH ? "STEALTH" : (n.flags & DN_DARK) ? "DARK" : "ONLINE";
+    const uint16_t sc = !online ? CRIT : (n.flags & DN_MASTER) ? ACCENT : !(n.flags & DN_ACK) ? WARN : (n.flags & DN_DARK) && !me ? MUTED : OK;
     textRight(kListW - 4, y + 4, 1, sc, BG, st);
     char up[12], bt[10] = "", gp[14] = "", rs[14] = "";
     fmtAge(up, sizeof(up), n.up_s);
@@ -1211,10 +1588,19 @@ static void drawNodes(const NodeState& s, uint32_t now) {
     if (n.reset == RW_CRASH) snprintf(rs, sizeof(rs), " CRASHED");
     else if (n.reset == RW_WATCHDOG) snprintf(rs, sizeof(rs), " HUNG");
     else if (n.reset == RW_BROWNOUT) snprintf(rs, sizeof(rs), " BROWNOUT");
-    if (n.flags & DN_MASTER) snprintf(b, sizeof(b), "%s  up %s%s%s", hwShort(n.hw), up, bt, gp);
-    else snprintf(b, sizeof(b), "%s %d dBm %u.%u%% loss up %s%s%s%s", hwShort(n.hw), n.link, n.loss_pct / 10,
-                  n.loss_pct % 10, up, bt, gp, rs);
-    text(6, y + 16, 1, rs[0] ? WARN : MUTED, BG, fit(b, 44));
+    if (portrait()) {   // two detail lines
+      if (n.flags & DN_MASTER) snprintf(b, sizeof(b), "%s  up %s", hwShort(n.hw), up);
+      else snprintf(b, sizeof(b), "%s  %d dBm  %u.%u%% loss", hwShort(n.hw), n.link, n.loss_pct / 10, n.loss_pct % 10);
+      text(6, y + 16, 1, MUTED, BG, fit(b, (kListW - 10) / 6));
+      if (n.flags & DN_MASTER) snprintf(b, sizeof(b), "%s%s", bt[0] ? bt + 1 : "", gp);
+      else snprintf(b, sizeof(b), "up %s%s%s%s", up, bt, gp, rs);
+      text(6, y + 28, 1, rs[0] ? WARN : MUTED, BG, fit(b, (kListW - 10) / 6));
+    } else {
+      if (n.flags & DN_MASTER) snprintf(b, sizeof(b), "%s  up %s%s%s", hwShort(n.hw), up, bt, gp);
+      else snprintf(b, sizeof(b), "%s %d dBm %u.%u%% loss up %s%s%s%s", hwShort(n.hw), n.link, n.loss_pct / 10,
+                    n.loss_pct % 10, up, bt, gp, rs);
+      text(6, y + 16, 1, rs[0] ? WARN : MUTED, BG, fit(b, 44));
+    }
     if (i + 1 < kDashNodes) tft->drawFastHLine(6, y + kRowH - 1, kListW - 10, PANEL);
   }
 }
@@ -1247,48 +1633,70 @@ static void pageBy(int dir, uint32_t now) {
 // ---------------------------------------------------------------------------
 // Settings screen
 
-static const Button kSetBack{240, 2, 76, 22};
-static const Button kSetDeploy{8, 30, 148, 40};
-static const Button kSetNight{164, 30, 148, 40};
-static const Button kSetBeep{8, 74, 148, 40};
-static const Button kSetTouch{164, 74, 148, 40};
-static const Button kSetDisplay{8, 118, 148, 40};
-static const Button kSetPair{164, 118, 148, 40};
+static Button kSetBack{240, 2, 76, 22};
+static Button kSetDeploy{8, 30, 148, 40};
+static Button kSetNight{164, 30, 148, 40};
+static Button kSetBeep{8, 74, 148, 40};
+static Button kSetTouch{164, 74, 148, 40};
+static Button kSetDisplay{8, 118, 148, 40};
+static Button kSetPair{164, 118, 148, 40};
 static uint32_t pairConfirmUntil_ = 0;   // "tap again to confirm"
 static bool wantUnpair_ = false;
-static const Button kSetBoard{8, 162, 148, 40};
-static const Button kSetBright{164, 162, 148, 40};
+static Button kSetBoard{8, 162, 148, 40};
+static Button kSetBright{164, 162, 148, 40};
 static const uint8_t kBrightSteps[5] = {10, 25, 50, 75, 100};
 
-static const Button kSetSd{0, 218, 320, 22};   // the SD line at the bottom
+static Button kSetSd{0, 218, 320, 22};   // the SD line at the bottom
+static int16_t kSetInfoY = 210;
 static uint8_t sdShown_ = 255;
 static uint32_t sdSavedShown_ = 0, sdDrawMs_ = 0;
+static void drawSettingsSd(const NodeState& s);
 static void drawSettings(const NodeState& s, uint32_t now) {
   tft->fillScreen(BG);
   text(8, 6, 2, ACCENT, BG, "SETTINGS");
+  text(112, 11, 1, DIM, BG, "v" SS_RELEASE);   // which firmware this screen runs
   drawButton(kSetBack, "BACK", BG, ACCENT, ACCENT);
   char b[48];
+  // Labels fit 18 characters a line: the buttons are narrower in portrait.
   const char* dep = dash_.deploy == DEPLOY_MOBILE ? "Mobile" : dash_.deploy == DEPLOY_PORTABLE ? "Portable" : "Stationary";
-  if (dashFresh(now)) snprintf(b, sizeof(b), "Deployment: %s\ntap: whole cluster", dep);
+  if (dashFresh(now)) snprintf(b, sizeof(b), "Deploy: %s\nwhole cluster", dep);
   else snprintf(b, sizeof(b), "Deployment\nneeds the master");
   drawButton(kSetDeploy, b, TEXT, PANEL, LINE);
-  snprintf(b, sizeof(b), "Theme: %s\n%s", set_.night ? "NIGHT (red)" : "DAY (blue)", set_.night ? "tap for day" : "tap for night");
+  snprintf(b, sizeof(b), "Theme: %s\n%s", set_.night ? "NIGHT" : "DAY", set_.night ? "tap for day" : "tap for night");
   drawButton(kSetNight, b, TEXT, PANEL, LINE);
-  snprintf(b, sizeof(b), "Alerts: beep %s\nclear, sound test", set_.beep ? "ON" : "OFF");
+#ifdef SS_V8
+  drawButton(kSetBeep, "Alerts\nbanner clears", TEXT, PANEL, LINE);
+#else
+  snprintf(b, sizeof(b), "Alerts: beep %s\nclear, test", set_.beep ? "ON" : "OFF");
   drawButton(kSetBeep, b, TEXT, PANEL, LINE);
-  drawButton(kSetTouch, "Touch setup\ntap three crosses again", TEXT, PANEL, LINE);
-  drawButton(kSetDisplay, "Display check\ncolors and orientation", TEXT, PANEL, LINE);
-  snprintf(b, sizeof(b), "Board: %s\ntap to change", set_.board == BOARD_32E ? "ESP32-32E" : "ESP32-2432S028");
+#endif
+  drawButton(kSetTouch, "Touch setup\nthree crosses", TEXT, PANEL, LINE);
+  drawButton(kSetDisplay, "Display\ncolors, rotate", TEXT, PANEL, LINE);
+#ifdef SS_V8
+  drawButton(kSetBoard, "Board: V8\nmaster", TEXT, PANEL, LINE);
+  drawButton(kSetPair, "Pair a node\nnodes asking", TEXT, PANEL, LINE);
+#else
+  snprintf(b, sizeof(b), "Board: %s\ntap to change", set_.board == BOARD_32E ? "ESP32-32E" : "2432S028");
   drawButton(kSetBoard, b, TEXT, PANEL, LINE);
-  if ((int32_t)(pairConfirmUntil_ - now) > 0) drawButton(kSetPair, "TAP AGAIN TO CONFIRM\nforgets its master", BG, WARN, WARN);
-  else drawButton(kSetPair, "Pair with a master\nnew or different one", TEXT, PANEL, LINE);
-  const uint8_t pct = set_.night ? (set_.bright_night ? set_.bright_night : 25) : (set_.bright_day ? set_.bright_day : 100);
-  snprintf(b, sizeof(b), "Brightness: %u%%\n%s, tap to change", pct, set_.night ? "night" : "day");
-  drawButton(kSetBright, b, TEXT, PANEL, LINE);
+  if ((int32_t)(pairConfirmUntil_ - now) > 0) drawButton(kSetPair, "TAP TO CONFIRM\nforgets master", BG, WARN, WARN);
+  else drawButton(kSetPair, "Pair w/ master\nnew or other", TEXT, PANEL, LINE);
+#endif
+  drawButton(kSetBright, "Screen\nbright, auto-off", TEXT, PANEL, LINE);
   // Who this is: the name given on the master (CLUSTER > EDIT on the web page) and its id
+#ifdef SS_V8
+  if (s.label && s.label[0]) snprintf(b, sizeof(b), "This master: %s (%04X)", s.label, s.my_id);
+  else snprintf(b, sizeof(b), "This master: %04X (Marauder V8)", s.my_id);
+#else
   if (s.label && s.label[0]) snprintf(b, sizeof(b), "This node: %s (%04X)", s.label, s.my_id);
   else snprintf(b, sizeof(b), "This node: %04X (name it in the web page's CLUSTER)", s.my_id);
-  text(8, 210, 1, TEXT, BG, fit(b, 52));
+#endif
+  text(8, kSetInfoY, 1, TEXT, BG, fit(b, colsFrom(8)));
+  drawSettingsSd(s);
+}
+// SETTINGS' SD line: redrawn alone, over itself, as the count goes up (the whole page used to
+// be cleared every few seconds while logging)
+static void drawSettingsSd(const NodeState& s) {
+  char b[64];
   char sd[28];
   switch (s.sd) {
     case SD_LOGGING: snprintf(sd, sizeof(sd), "SD: logging, %lu saved", (unsigned long)s.sd_saved); break;
@@ -1298,7 +1706,9 @@ static void drawSettings(const NodeState& s, uint32_t now) {
     default: snprintf(sd, sizeof(sd), "SD: no card"); break;
   }
   snprintf(b, sizeof(b), "%s  >  SD CARD", sd);
-  text(8, 225, 1, s.sd == SD_ERROR || s.sd == SD_FULL || s.sd == SD_UNFORMATTED ? WARN : ACCENT, BG, b);
+  const int cols = colsFrom(8);
+  for (int k = (int)strlen(b); k < cols && k < (int)sizeof(b) - 1; ++k) { b[k] = ' '; b[k + 1] = 0; }
+  text(8, kSetSd.y + 3, 1, s.sd == SD_ERROR || s.sd == SD_FULL || s.sd == SD_UNFORMATTED ? WARN : ACCENT, BG, fit(b, colsFrom(8)));
   sdShown_ = s.sd;
   sdSavedShown_ = s.sd_saved;
 }
@@ -1306,36 +1716,139 @@ static void drawSettings(const NodeState& s, uint32_t now) {
 // ---------------------------------------------------------------------------
 // Alerts: beep on/off, test the speaker, how long the banner stays
 
-static const Button kAlBack{240, 2, 76, 22};
-static const Button kAlBeep{8, 30, 148, 40};
-static const Button kAlTest{164, 30, 148, 40};
-static const Button kAlClear[4] = {{8, 100, 72, 36}, {86, 100, 72, 36}, {164, 100, 72, 36}, {242, 100, 70, 36}};
+static Button kAlBack{240, 2, 76, 22};
+static Button kAlBeep{8, 30, 148, 40};
+static Button kAlTest{164, 30, 148, 40};
+static Button kAlClear[4] = {{8, 100, 72, 36}, {86, 100, 72, 36}, {164, 100, 72, 36}, {242, 100, 70, 36}};
 static const uint8_t kClearVals[4] = {30, 60, 5, 255};
 static const char* const kClearText[4] = {"30 S", "1 MIN", "5 MIN", "NEVER"};
+// ---------------------------------------------------------------------------
+// SCREEN (SETTINGS > Screen): this board's brightness, auto-off and stealth. The settings
+// live on the master (a CYD node's, like the web page's EDIT; the V8's own), so a tap asks
+// the master and the page shows the new value straight away while it goes through.
+
+static const char* const kAutoText[SA_COUNT] = {"never", "30 s", "1 min", "5 min", "15 min"};
+static uint8_t pendMode_ = 0xFF, pendAuto_ = 0xFF;
+static uint32_t pendMs_ = 0;
+static uint8_t myMode(uint32_t now) {
+  if (pendMode_ != 0xFF && now - pendMs_ < 5000) return pendMode_;
+  return lastPair_.stealth ? SS_STEALTH : lastPair_.screen_off ? SS_OFF : SS_ON;
+}
+static uint8_t myAutoNow(uint32_t now) {
+  if (pendAuto_ != 0xFF && now - pendMs_ < 5000) return pendAuto_;
+  return lastPair_.screen_auto < SA_COUNT ? lastPair_.screen_auto : SA_NEVER;
+}
+static const char* modeText(uint8_t m) { return m == SS_STEALTH ? "STEALTH" : m == SS_OFF ? "OFF" : m == SS_FOLLOW ? "FOLLOW" : "ON"; }
+
+static void drawScreenPage(uint32_t now) {
+  tft->fillScreen(BG);
+  text(8, 6, 2, ACCENT, BG, "SCREEN");
+  drawButton(kSetBack, "BACK", BG, ACCENT, ACCENT);
+  char b[48];
+  const uint8_t pct = set_.night ? (set_.bright_night ? set_.bright_night : 25) : (set_.bright_day ? set_.bright_day : 100);
+  snprintf(b, sizeof(b), "Brightness %u%%\n%s, tap", pct, set_.night ? "night" : "day");
+  drawButton(kSetDeploy, b, TEXT, PANEL, LINE);
+  snprintf(b, sizeof(b), "Auto-off: %s\ntap to change", kAutoText[myAutoNow(now)]);
+  drawButton(kSetNight, b, TEXT, PANEL, LINE);
+  const uint8_t m = myMode(now);
+  snprintf(b, sizeof(b), "Screen: %s\ntap: %s", modeText(m), m == SS_ON ? "OFF" : m == SS_OFF ? "STEALTH" : "ON");
+  drawButton(kSetBeep, b, m == SS_ON ? TEXT : WARN, PANEL, m == SS_ON ? LINE : WARN);
+  drawButton(kSetTouch, "TURN OFF NOW\nhold to wake", TEXT, PANEL, LINE);
+  const uint8_t aw = lastPair_.alert_wake;
+  char info[240];
+  snprintf(info, sizeof(info), "Off: hold a finger on it to wake it. STEALTH: also LED and beeps off, alerts don't "
+                               "wake it. Alerts that wake it: %s (set on the master's web page).",
+           aw == AW_ALL ? "all" : aw == AW_NONE ? "none" : "critical");
+  wrap(8, kSetDisplay.y + 4, colsFrom(8), MUTED, info);
+}
+
+// A node's page (CLUSTER > tap its row): LOCATE, its screen or LED, its auto-off
+static uint8_t nodePendMode_ = 0xFF, nodePendAuto_ = 0xFF;
+static uint32_t nodePendMs_ = 0;
+static uint16_t nodePendId_ = 0;
+static const DashNode* selNode() {
+  for (uint8_t i = 0; i < nodes_.n && i < kDashNodes; ++i) if (nodes_.nodes[i].id == nodeSel_) return &nodes_.nodes[i];
+  return nullptr;
+}
+static uint8_t nodeMode(const DashNode& n, uint32_t now) {
+  if (nodePendId_ == n.id && nodePendMode_ != 0xFF && now - nodePendMs_ < 5000) return nodePendMode_;
+  return n.scr & 3;
+}
+static uint8_t nodeAuto(const DashNode& n, uint32_t now) {
+  if (nodePendId_ == n.id && nodePendAuto_ != 0xFF && now - nodePendMs_ < 5000) return nodePendAuto_;
+  const uint8_t a = (uint8_t)(n.scr >> 2);
+  return a < SA_COUNT ? a : SA_NEVER;
+}
+static uint8_t nextNodeMode(uint8_t hw, uint8_t m) {   // FOLLOW > ON > OFF > STEALTH (LED boards: no OFF)
+  if (ledOnlyHw(hw)) return m == SS_FOLLOW ? SS_ON : m == SS_ON ? SS_STEALTH : SS_FOLLOW;
+  return (uint8_t)((m + 1) & 3);
+}
+// full: the whole page (opened, or the node appeared); otherwise only what can change,
+// drawn over itself (clearing the page each time its row updated made it flash)
+static void drawNodePage(uint32_t now, bool full) {
+  const DashNode* n = selNode();
+  if (full || !n) {
+    tft->fillScreen(BG);
+    drawButton(kSetBack, "BACK", BG, ACCENT, ACCENT);
+  }
+  char b[64];
+  if (!n) {
+    text(8, 6, 2, ACCENT, BG, "NODE");
+    wrap(8, 40, colsFrom(8), MUTED, "Waiting for the master's list of nodes...");
+    return;
+  }
+  snprintf(b, sizeof(b), "%04X", n->id);
+  text(8, 6, 2, ACCENT, BG, b);
+  snprintf(b, sizeof(b), "%s %s", n->label[0] ? n->label : hwShort(n->hw), (n->flags & DN_ONLINE) ? "online" : "OFFLINE");
+  if (!full) tft->fillRect(64, 10, kSetBack.x - 66, 10, BG);   // small, and only when online/offline changes
+  text(64, 11, 1, (n->flags & DN_ONLINE) ? OK : WARN, BG, fit(b, (kSetBack.x - 70) / 6));
+  if (full) drawButton(kSetDeploy, "LOCATE", BG, ACCENT, ACCENT);
+  const bool led = ledOnlyHw(n->hw);
+  const uint8_t m = nodeMode(*n, now);
+  const uint8_t nx = nextNodeMode(n->hw, m);
+  snprintf(b, sizeof(b), "%s: %s\ntap: %s", led ? "LED" : "Screen", m == SS_FOLLOW ? "FOLLOW" : modeText(m), nx == SS_FOLLOW ? "FOLLOW" : modeText(nx));
+  drawButton(kSetNight, b, m == SS_STEALTH || m == SS_OFF ? WARN : TEXT, PANEL, m == SS_STEALTH || m == SS_OFF ? WARN : LINE);
+  if (screenHw(n->hw)) {
+    snprintf(b, sizeof(b), "Auto-off: %s\ntap to change", kAutoText[nodeAuto(*n, now)]);
+    drawButton(kSetBeep, b, TEXT, PANEL, LINE);
+  }
+  if (full) wrap(8, kSetDisplay.y + 4, colsFrom(8), MUTED,
+       led ? "LED ON: lit while it runs. STEALTH: dark (LOCATE still flashes it). FOLLOW: the master's node-screens setting."
+           : "OFF: asleep until a finger is held on it. STEALTH: also LED and beeps off, alerts don't wake it. FOLLOW: the master's node-screens setting.");
+}
+
 static void drawAlerts() {
   tft->fillScreen(BG);
   text(8, 6, 2, ACCENT, BG, "ALERTS");
   drawButton(kAlBack, "BACK", BG, ACCENT, ACCENT);
-  drawButton(kAlBeep, set_.beep ? "Beep on alerts: ON\ntap to turn off" : "Beep on alerts: OFF\ntap to turn on", TEXT, PANEL, LINE);
-  drawButton(kAlTest, "TEST BEEP\nplays the alert sound", TEXT, PANEL, LINE);
-  text(8, 84, 1, TEXT, BG, "Alert banner clears itself after:");
+#ifndef SS_V8   // no speaker on the V8
+  drawButton(kAlBeep, set_.beep ? "Beep: ON\ntap to turn off" : "Beep: OFF\ntap to turn on", TEXT, PANEL, LINE);
+  drawButton(kAlTest, "TEST BEEP\nalert sound", TEXT, PANEL, LINE);
+#endif
+#ifdef SS_V8
+  const int16_t ay = 36;   // no beep buttons above
+#else
+  const int16_t ay = 84;
+#endif
+  text(8, ay, 1, TEXT, BG, "Alert banner clears after:");
   const uint8_t cur = set_.clear_s ? set_.clear_s : 60;
   for (int i = 0; i < 4; ++i) {
     const bool sel = kClearVals[i] == cur;
     drawButton(kAlClear[i], kClearText[i], sel ? BG : TEXT, sel ? ACCENT : PANEL, sel ? ACCENT : LINE);
   }
-  text(8, 150, 1, MUTED, BG, "Tap the banner to clear it sooner. EVENTS keeps");
-  text(8, 162, 1, MUTED, BG, "every alert either way.");
-  text(8, 186, 1, MUTED, BG, "Speaker: the 2-pin SPK plug (8 ohm, 0.5-3 W).");
-  text(8, 198, 1, MUTED, BG, "No sound on TEST BEEP? Check the plug, and that");
-  text(8, 210, 1, MUTED, BG, "SETTINGS > Board matches your board.");
+  int16_t y = wrap(8, kAlClear[0].y + 50, colsFrom(8), MUTED, "Tap the banner to clear it sooner. EVENTS keeps every alert either way.") + 12;
+#ifndef SS_V8
+  wrap(8, y, colsFrom(8), MUTED, "Speaker: the 2-pin SPK plug (8 ohm, 0.5-3 W). No sound on TEST BEEP? Check the plug, and that SETTINGS > Board matches your board.");
+#else
+  (void)y;
+#endif
 }
 
 // ---------------------------------------------------------------------------
 // SD card: status, and FORMAT (erases everything on the card) behind a second tap
 
-static const Button kSdBack{240, 2, 76, 22};
-static const Button kSdFormat{60, 160, 200, 44};
+static Button kSdBack{240, 2, 76, 22};
+static Button kSdFormat{60, 160, 200, 44};
 static uint32_t sdConfirmUntil_ = 0;
 static uint8_t sdScrShown_ = 255;
 static uint32_t sdScrSaved_ = 0;
@@ -1353,26 +1866,24 @@ static void drawSd(const NodeState& s, uint32_t now) {
   drawButton(kSdBack, "BACK", BG, ACCENT, ACCENT);
   const uint32_t mb = cydsd::cardMB();
   switch (s.sd) {
-    case SD_LOGGING: snprintf(b, sizeof(b), "Logging: %lu records since power on", (unsigned long)s.sd_saved); break;
+    case SD_LOGGING: snprintf(b, sizeof(b), "Logging: %-8lu saved", (unsigned long)s.sd_saved); break;   // one line, padded
     case SD_ERROR: snprintf(b, sizeof(b), "Card is in but can't be written"); break;
     case SD_FULL: snprintf(b, sizeof(b), "Card is full"); break;
     case SD_UNFORMATTED: snprintf(b, sizeof(b), "Card found, but not FAT32 (exFAT?): FORMAT it"); break;
     default: snprintf(b, sizeof(b), "No card found: check it's pushed all the way in"); break;
   }
-  text(8, 36, 1, s.sd == SD_LOGGING ? TEXT : WARN, BG, b);
+  int16_t y = wrap(8, 36, colsFrom(8), s.sd == SD_LOGGING ? TEXT : WARN, b) + 4;
   if (mb) snprintf(b, sizeof(b), "Card: %lu MB", (unsigned long)mb);
   else snprintf(b, sizeof(b), "Card: -");
-  text(8, 52, 1, MUTED, BG, b);
+  y = wrap(8, y, colsFrom(8), MUTED, b) + 4;
   const char* f = cydsd::fileName();
   snprintf(b, sizeof(b), "File: %s", f[0] ? f : "(nothing written yet)");
-  text(8, 68, 1, MUTED, BG, fit(b, 52));
+  y = wrap(8, y, colsFrom(8), MUTED, b) + 4;
   if (cydsd::formatResult()[0]) {
     snprintf(b, sizeof(b), "Last format: %s", cydsd::formatResult());
-    text(8, 84, 1, cydsd::formatOk() ? TEXT : WARN, BG, fit(b, 52));
+    y = wrap(8, y, colsFrom(8), cydsd::formatOk() ? TEXT : WARN, b) + 4;
   }
-  text(8, 108, 1, MUTED, BG, "FORMAT erases EVERYTHING on the card, logs");
-  text(8, 120, 1, MUTED, BG, "included, and sets it up as FAT32. Works for a");
-  text(8, 132, 1, MUTED, BG, "card from a camera or phone, or one that fails.");
+  wrap(8, y + 8, colsFrom(8), MUTED, "FORMAT erases EVERYTHING on the card, logs included, and sets it up as FAT32. Works for a card from a camera or phone, or one that fails.");
   if ((int32_t)(sdConfirmUntil_ - now) > 0) drawButton(kSdFormat, "TAP AGAIN TO ERASE ALL DATA", BG, WARN, WARN);
   else drawButton(kSdFormat, "FORMAT SD CARD\nerases all data", WARN, PANEL, WARN);
   sdScrShown_ = s.sd;
@@ -1380,10 +1891,143 @@ static void drawSd(const NodeState& s, uint32_t now) {
 }
 
 // ---------------------------------------------------------------------------
+// PAIR (master with a screen): open pairing, then accept the nodes that ask to join
+
+static PairAction pairAct_[4];
+static uint8_t pairActN_ = 0;
+static void queuePair(uint8_t kind, const uint8_t* mac = nullptr) {
+  if (pairActN_ >= 4) return;
+  PairAction& a = pairAct_[pairActN_++];
+  a.kind = kind;
+  if (mac) memcpy(a.mac, mac, 6);
+}
+static Button kPairBack{240, 2, 76, 22};
+static Button kPairToggle{8, 30, 148, 30};
+static constexpr uint8_t kPairRows = 3;
+static int16_t pairRowY(uint8_t i) { return (int16_t)((portrait() ? 112 : 96) + i * (portrait() ? 66 : 46)); }
+// ACCEPT / IGNORE for row i
+static Button pairBtn(uint8_t i, bool accept) {
+  const int16_t y = pairRowY(i);
+  if (portrait()) return Button{(int16_t)(accept ? 8 : W / 2 + 4), (int16_t)(y + 36), (int16_t)(W / 2 - 12), 26};
+  return Button{(int16_t)(accept ? W - 152 : W - 76), (int16_t)(y + 14), 70, 26};
+}
+static PairCand pairShown_[kPairRows];
+static uint8_t pairShownN_ = 0;
+static void drawPair(const NodeState& s, uint32_t now) {
+  (void)now;
+  tft->fillScreen(BG);
+  text(8, 6, 2, ACCENT, BG, portrait() ? "PAIR" : "PAIR A NODE");
+  drawButton(kPairBack, "BACK", BG, ACCENT, ACCENT);
+  char b[48];
+  if (s.pair_open) {
+    drawButton(kPairToggle, "CLOSE PAIRING", TEXT, PANEL, LINE);   // the countdown: drawPairLive
+  } else {
+    drawButton(kPairToggle, "OPEN PAIRING", BG, OK, OK);
+    text(kPairToggle.x + kPairToggle.w + 8, kPairToggle.y + 11, 1, MUTED, BG, "Closed");
+  }
+  wrap(8, 66, colsFrom(8), MUTED, "On the node: hold BOOT 5 s (or send it \"pair\"), then bring it within arm's reach.");
+  pairShownN_ = 0;
+  if (!s.n_cands) {
+    textCenter(W / 2, pairRowY(0) + 20, 1, MUTED, BG, s.pair_open ? "Waiting for a node to ask..." : "Open pairing to add a node");
+    return;
+  }
+  for (uint8_t i = 0; i < s.n_cands && i < kPairRows; ++i) {
+    const PairCand& c = s.cands[i];
+    pairShown_[pairShownN_++] = c;
+    const int16_t y = pairRowY(i);
+    tft->drawFastHLine(6, y - 4, W - 12, PANEL);
+    snprintf(b, sizeof(b), "%04X  %s", c.id, hwShort(c.hw));   // signal: drawPairLive
+    text(8, y, 1, TEXT, BG, b);
+    if (c.state == 2) {
+      text(8, y + 16, 1, OK, BG, "Accepted, joining...");
+    } else if (c.state == 1) {
+      char code[10];
+      snprintf(code, sizeof(code), "%03lu %03lu", (unsigned long)(c.code / 1000 % 1000), (unsigned long)(c.code % 1000));
+      text(8, y + 14, 2, ACCENT, BG, code);
+      if (portrait()) text(104, y + 18, 1, MUTED, BG, "same on node?");
+      drawButton(pairBtn(i, true), "ACCEPT", BG, OK, OK);
+      drawButton(pairBtn(i, false), "IGNORE", TEXT, PANEL, CRIT);
+    } else {
+      text(8, y + 16, 1, WARN, BG, "Bring it closer to this master");
+      drawButton(pairBtn(i, false), "IGNORE", TEXT, PANEL, LINE);
+    }
+  }
+}
+
+// The parts that change every second, drawn over just their own spot (no flicker)
+static void drawPairLive(const NodeState& s) {
+  char b[24];
+  const int16_t tx = kPairToggle.x + kPairToggle.w + 8, ty = kPairToggle.y + 11;
+  tft->fillRect(tx, ty, W - tx, 8, BG);
+  if (s.pair_open) {
+    snprintf(b, sizeof(b), "Open, %u:%02u left", s.pair_left_s / 60, s.pair_left_s % 60);
+    text(tx, ty, 1, OK, BG, b);
+  }
+  for (uint8_t i = 0; i < pairShownN_ && i < s.n_cands; ++i) {
+    const int16_t y = pairRowY(i), x = (int16_t)(8 + 6 * 16);
+    tft->fillRect(x, y, W - x - 8, 8, BG);
+    snprintf(b, sizeof(b), "%d dBm", s.cands[i].rssi);
+    text(x, y, 1, s.cands[i].rssi >= -55 ? OK : WARN, BG, b);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Layout: the positions that depend on the orientation
+
+static void layout() {
+  const bool p = portrait();
+  kTabY = H - 24;
+  kHeader = Button{0, 0, W, 22};
+  kBanner = Button{0, 24, W, 32};
+  kListW = W - 44;
+  kPgUp = Button{(int16_t)(W - 40), 24, 40, (int16_t)((kTabY - 24) / 2 - 1)};
+  kPgDown = Button{(int16_t)(W - 40), (int16_t)(kPgUp.y + kPgUp.h + 2), 40, (int16_t)(kTabY - kPgUp.y - kPgUp.h - 4)};
+  kRowH = p ? 42 : 29;
+  kEvH = p ? 50 : 35;
+  // Two columns of buttons: settings (5 rows), alerts
+  const int16_t cw = (W - 24) / 2, x2 = 16 + cw;
+  const int16_t by = 30, bh = p ? 46 : 40, step = p ? 52 : 44;
+  Button* grid[8] = {&kSetDeploy, &kSetNight, &kSetBeep, &kSetTouch, &kSetDisplay, &kSetPair, &kSetBoard, &kSetBright};
+  for (uint8_t i = 0; i < 8; ++i) *grid[i] = Button{(int16_t)(i % 2 ? x2 : 8), (int16_t)(by + (i / 2) * step), cw, bh};
+  kSetInfoY = by + 4 * step + (p ? 6 : 2);
+  kSetSd = Button{0, (int16_t)(kSetInfoY + 12), W, (int16_t)(H - kSetInfoY - 12)};
+  kSetBack = kAlBack = kSdBack = Button{(int16_t)(W - 80), 2, 76, 22};
+  kAlBeep = Button{8, 30, cw, 40};
+  kAlTest = Button{x2, 30, cw, 40};
+  const int16_t clw = (W - 16 - 18) / 4;
+#ifdef SS_V8
+  const int16_t aly = 52;
+#else
+  const int16_t aly = 100;
+#endif
+  for (uint8_t i = 0; i < 4; ++i) kAlClear[i] = Button{(int16_t)(8 + i * (clw + 6)), aly, clw, 36};
+  kSdFormat = Button{(int16_t)((W - 200) / 2), (int16_t)(H - 80), 200, 44};
+  // Display check: four buttons (a row in landscape, two rows in portrait), then LOOKS GOOD
+  if (p) {
+    const int16_t dw = (W - 16 - 6) / 2;
+    kDispInvert = Button{8, 180, dw, 36};
+    kDispSwap = Button{(int16_t)(14 + dw), 180, dw, 36};
+    kDispRotate = Button{8, 222, dw, 36};
+    kDispPortrait = Button{(int16_t)(14 + dw), 222, dw, 36};
+  } else {
+    const int16_t dw = (W - 16 - 15) / 4;
+    kDispInvert = Button{8, 150, dw, 36};
+    kDispSwap = Button{(int16_t)(13 + dw), 150, dw, 36};
+    kDispRotate = Button{(int16_t)(18 + 2 * dw), 150, dw, 36};
+    kDispPortrait = Button{(int16_t)(23 + 3 * dw), 150, dw, 36};
+  }
+  kDispOk = Button{8, (int16_t)(H - 46), (int16_t)(W - 16), 38};
+  kPairBack = kSetBack;
+  kPairToggle = Button{8, 30, (int16_t)(portrait() ? 120 : 148), 30};
+  kBoard2432 = Button{12, 70, (int16_t)(W - 24), 60};
+  kBoard32E = Button{12, 142, (int16_t)(W - 24), 60};
+  forgetParts();
+}
+
+// ---------------------------------------------------------------------------
 // Identify: "which one is this?"
 
 static bool identifying_ = false;
-static bool wasDark_ = false;
 static void drawIdentify(const NodeState& s, uint32_t now) {
   static uint32_t last = 0;
   if (now - last < 250) return;
@@ -1400,7 +2044,6 @@ static void drawIdentify(const NodeState& s, uint32_t now) {
 static int16_t pressRaw_[2] = {0, 0};
 static uint32_t pressMs_ = 0;
 static uint32_t lastTap_ = 0;
-static uint32_t wakeUntil_ = 0;
 
 static void onTap(int16_t x, int16_t y, uint32_t now) {
   switch (screen_) {
@@ -1423,9 +2066,15 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
         redraw_ = true;
       } else if (hit(kDispRotate, x, y)) {
         set_.rot180 ^= 1;
-        tft->setRotation(set_.rot180 ? 3 : 1);
+        applyRotation();
         saveSettings();
         redraw_ = true;
+      } else if (hit(kDispPortrait, x, y)) {   // portrait <-> landscape
+        set_.portrait ^= 1;
+        saveSettings();
+        applyRotation();
+        if (!curCal().valid()) { calFromDisplay_ = true; startCalibration(); }   // first time this way round
+        else redraw_ = true;
       } else if (hit(kDispOk, x, y)) {
         set_.done = 1;
         fullSetup_ = false;
@@ -1433,13 +2082,73 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
         go(S_DASH);
       }
       break;
+    case S_SCREEN:
+      if (hit(kSetBack, x, y)) { go(S_SETTINGS); break; }
+      if (hit(kSetDeploy, x, y)) {
+        uint8_t& v = set_.night ? set_.bright_night : set_.bright_day;
+        const uint8_t cur = v ? v : (set_.night ? 25 : 100);
+        uint8_t next = kBrightSteps[0];
+        for (uint8_t i = 0; i < 5; ++i) if (kBrightSteps[i] > cur) { next = kBrightSteps[i]; break; }
+        v = next;  // past 100 wraps to the dimmest
+        saveSettings();
+        backlight(true);
+      } else if (hit(kSetNight, x, y)) {
+        pendAuto_ = (uint8_t)((myAutoNow(now) + 1) % SA_COUNT);
+        pendMode_ = myMode(now);
+        pendMs_ = now;
+        queueCmd(DC_NODE_AUTO, pendAuto_, 0, lastPair_.my_id);
+      } else if (hit(kSetBeep, x, y)) {
+        const uint8_t m = myMode(now);
+        pendMode_ = m == SS_ON ? SS_OFF : m == SS_OFF ? SS_STEALTH : SS_ON;
+        pendAuto_ = myAutoNow(now);
+        pendMs_ = now;
+        queueCmd(DC_NODE_SCREEN, pendMode_, 0, lastPair_.my_id);
+        if (pendMode_ != SS_ON) awakeUntil_ = now + 10000;   // stays up a moment to show the change
+      } else if (hit(kSetTouch, x, y)) {
+        sleepNow_ = true;
+        go(S_DASH);
+      }
+      redraw_ = true;
+      break;
+    case S_NODE: {
+      if (hit(kSetBack, x, y)) { go(S_NODES); break; }
+      const DashNode* n = selNode();
+      if (!n) break;
+      if (hit(kSetDeploy, x, y)) queueCmd(DC_IDENTIFY, 0, 0, n->id);
+      else if (hit(kSetNight, x, y)) {
+        const uint8_t a = nodeAuto(*n, now);
+        nodePendMode_ = nextNodeMode(n->hw, nodeMode(*n, now));
+        nodePendAuto_ = a;
+        nodePendId_ = n->id;
+        nodePendMs_ = now;
+        queueCmd(DC_NODE_SCREEN, nodePendMode_, 0, n->id);
+      } else if (screenHw(n->hw) && hit(kSetBeep, x, y)) {
+        nodePendMode_ = nodeMode(*n, now);
+        nodePendAuto_ = (uint8_t)((nodeAuto(*n, now) + 1) % SA_COUNT);
+        nodePendId_ = n->id;
+        nodePendMs_ = now;
+        queueCmd(DC_NODE_AUTO, nodePendAuto_, 0, n->id);
+      }
+      redraw_ = true;
+      break;
+    }
     case S_ALERTS:
       if (hit(kAlBack, x, y)) go(S_SETTINGS);
+#ifndef SS_V8
       else if (hit(kAlBeep, x, y)) { set_.beep ^= 1; saveSettings(); redraw_ = true; if (set_.beep) playBeeps(now); }
       else if (hit(kAlTest, x, y)) playBeeps(now);
+#endif
       else
         for (int i = 0; i < 4; ++i)
           if (hit(kAlClear[i], x, y)) { set_.clear_s = kClearVals[i]; saveSettings(); redraw_ = true; forgetParts(); }
+      break;
+    case S_PAIR:
+      if (hit(kPairBack, x, y)) { go(S_SETTINGS); break; }
+      if (hit(kPairToggle, x, y)) { queuePair(lastPair_.pair_open ? PA_CLOSE : PA_OPEN); redraw_ = true; break; }
+      for (uint8_t i = 0; i < pairShownN_; ++i) {
+        if (pairShown_[i].state == 1 && hit(pairBtn(i, true), x, y)) { queuePair(PA_ACCEPT, pairShown_[i].mac); redraw_ = true; }
+        else if (pairShown_[i].state != 2 && hit(pairBtn(i, false), x, y)) { queuePair(PA_IGNORE, pairShown_[i].mac); redraw_ = true; }
+      }
       break;
     case S_SD:
       if (cydsd::formatPending()) break;
@@ -1453,16 +2162,8 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
     case S_SETTINGS:
       if (hit(kSetBack, x, y)) go(lastTab_);
       else if (hit(kSetSd, x, y)) go(S_SD);
-      else if (hit(kSetBright, x, y)) {
-        uint8_t& v = set_.night ? set_.bright_night : set_.bright_day;
-        const uint8_t cur = v ? v : (set_.night ? 25 : 100);
-        uint8_t next = kBrightSteps[0];
-        for (uint8_t i = 0; i < 5; ++i) if (kBrightSteps[i] > cur) { next = kBrightSteps[i]; break; }
-        v = next;  // past 100 wraps to the dimmest
-        saveSettings();
-        backlight(true);
-        redraw_ = true;
-      } else if (hit(kSetNight, x, y)) {
+      else if (hit(kSetBright, x, y)) go(S_SCREEN);
+      else if (hit(kSetNight, x, y)) {
         set_.night ^= 1;
         saveSettings();
         buildColors();
@@ -1476,6 +2177,12 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
       } else if (hit(kSetBeep, x, y)) go(S_ALERTS);
       else if (hit(kSetTouch, x, y)) startCalibration();
       else if (hit(kSetDisplay, x, y)) go(S_DISPLAY);
+#ifdef SS_V8
+      else if (hit(kSetPair, x, y)) {   // master: the PAIR screen, pairing opened
+        if (!lastPair_.pair_open) queuePair(PA_OPEN);
+        go(S_PAIR);
+      }
+#else
       else if (hit(kSetBoard, x, y)) {
         led(false, false, false);
         set_.board = set_.board == BOARD_32E ? BOARD_2432 : BOARD_32E;
@@ -1486,14 +2193,28 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
         else pairConfirmUntil_ = now + 4000;
         redraw_ = true;
       }
+#endif
       break;
     case S_DEVICES:
     case S_DETAIL:
     case S_EVENTS:
     case S_NODES:
       if (hit(kHeader, x, y)) { go(S_SETTINGS); break; }
-      if (y >= kTabY) { go(kTabScreens[x / 80 < 4 ? x / 80 : 3]); break; }
-      if (screen_ == S_DETAIL) { if (hit(kBack, x, y)) go(S_DEVICES); break; }
+      if (y >= kTabY) { go(kTabScreens[tabAt(x)]); break; }
+      if (screen_ == S_DETAIL) {
+        if (hit(kBack, x, y)) go(S_DEVICES);
+        else if (ringable(detail_) && hit(ringBtn(), x, y) && now - ringAskedMs_ > 3000) {
+          ringAskedMs_ = now;   // the answer comes as a notice in the banner
+          queueCmd(DC_RING, 0, 0, detail_.id);
+          partHash_[P_LINE0] = 0;   // redraw: the button says ASKED
+        } else if (askable(detail_) && hit(askBtn(), x, y) && !askBusy(detail_, now)) {
+          askTapMs_ = now;          // the answer shows in the rows within a few seconds
+          detail_.ask = AS_NONE;    // drop the old answer until the new one comes
+          queueCmd(DC_ASK, 0, 0, detail_.id);
+          partHash_[P_LINE0] = 0;
+        }
+        break;
+      }
       if (hit(kPgUp, x, y)) { pageBy(-1, now); break; }
       if (hit(kPgDown, x, y)) { pageBy(1, now); break; }
       if (screen_ == S_DEVICES && viewMs_ && x < kListW && y >= kRowY) {
@@ -1503,14 +2224,28 @@ static void onTap(int16_t x, int16_t y, uint32_t now) {
           go(S_DETAIL);
         }
       }
+      if (screen_ == S_NODES && viewMs_ && x < kListW && y >= kRowY) {   // a node's page
+        const int row = (y - kRowY) / kRowH;
+        if (row >= 0 && row < nodes_.n && row < kDashNodes) {
+          const DashNode& n = nodes_.nodes[row];
+#ifdef SS_V8
+          if (n.flags & DN_MASTER) { go(S_SCREEN); break; }   // this V8: its own screen settings
+#endif
+          if (n.flags & DN_MASTER) break;
+          nodeSel_ = n.id;
+          go(S_NODE);
+        }
+      }
       break;
     case S_DASH:
       if (hit(kHeader, x, y)) { go(S_SETTINGS); break; }
-      if (y >= kTabY) { go(kTabScreens[x / 80 < 4 ? x / 80 : 3]); break; }
+      if (y >= kTabY) { go(kTabScreens[tabAt(x)]); break; }
       if (hit(kBanner, x, y)) { ackedSeq_ = dash_.alert.seq; partHash_[P_BANNER] = 0; break; }
       if (dashFresh(now)) {
         for (uint8_t i = 0; i < 8; ++i)
           if (hit(tileBtn(i), x, y)) {
+            if (!tileArmed(i, now)) { armTile_ = (int8_t)i; armMs_ = now; break; }   // first tap: "OFF?"
+            armTile_ = -1;
             pendingCats_ ^= catBit(kTileCats[i]);
             pendingCatsMs_ = now;
             queueCmd(DC_TOGGLE_CAT, kTileCats[i]);
@@ -1562,40 +2297,70 @@ static void pollTouch(const NodeState& s, uint32_t now) {
         // Three taps that all read the same: we're listening on the wrong wiring.
         if (abs(calRaw_[0][0] - calRaw_[1][0]) < 40 && abs(calRaw_[0][1] - calRaw_[2][1]) < 40 &&
             abs(calRaw_[0][1] - calRaw_[1][1]) < 40) {
+#ifndef SS_V8
           set_.touch_bus = set_.touch_bus == TB_SHARED ? TB_OWN : TB_SHARED;
           saveSettings();
+#endif
           Serial.printf("[cyd] touch: switching to %s\n", set_.touch_bus == TB_SHARED ? "the display's SPI bus" : "its own pins");
         }
         calStep_ = 0; calFailed_ = true; redraw_ = true; return;
       }
-      set_.cal = c;
-      set_.cal_rot = set_.rot180;
+      if (set_.portrait) { set_.cal_p = c; set_.calp_rot = set_.rot180; }
+      else { set_.cal = c; set_.cal_rot = set_.rot180; }
       saveSettings();
-      go(fullSetup_ || set_.board == BOARD_UNSET ? S_BOARD : (set_.done ? S_SETTINGS : S_DISPLAY));
+      go((fullSetup_ || set_.board == BOARD_UNSET) && set_.board != BOARD_V8 ? S_BOARD : (set_.done && !fullSetup_ && !calFromDisplay_ ? S_SETTINGS : S_DISPLAY));
+      calFromDisplay_ = false;
     }
     return;
   }
-  if (!held) { pressed_ = false; return; }
-  if (pressed_) return;  // act once per press
-  pressed_ = true;
-  lastActivity_ = now;
-  if (now - lastTap_ < 250) return;
-  lastTap_ = now;
-  if (s.screen_off && (int32_t)(wakeUntil_ - now) <= 0) {  // first tap only wakes the screen
-    wakeUntil_ = now + 30000;
+  // A tap needs 3 readings in a row at about the same spot. One noisy reading over the
+  // pressure line was enough before, and with the V8's screen polled every few ms (its own
+  // task since 2.2.1) that turned categories off with nobody touching it.
+  static uint8_t streak = 0;
+  static int16_t sx = 0, sy = 0;
+  if (down) {
+    if (streak && abs(rx - sx) < 250 && abs(ry - sy) < 250) { if (streak < 255) ++streak; }
+    else { streak = 1; sx = rx; sy = ry; }
+  } else if (!held) {
+    streak = 0;
+  }
+  const uint32_t autoMs = screenAutoMs(s.screen_auto);
+  const uint32_t window = autoMs ? autoMs : 30000;
+  // Asleep: a finger held half a second wakes it, and that press does nothing else
+  static uint32_t holdFrom = 0;
+  if (asleep_) {
+    if (!held || streak < 3) { holdFrom = 0; if (!held) pressed_ = false; return; }
+    if (!holdFrom) holdFrom = now;
+    if (!pressed_ && now - holdFrom >= 500) {
+      pressed_ = true;   // swallowed: nothing happens on release
+      holdFrom = 0;
+      sleepNow_ = false;
+      lastActivity_ = now;
+      awakeUntil_ = now + window;
+    }
     return;
   }
-  if (s.screen_off) wakeUntil_ = now + 30000;
+  holdFrom = 0;
+  if (!held) { pressed_ = false; return; }
+  if (pressed_) return;  // act once per press
+  if (streak < 3) return;
+  pressed_ = true;
+  lastActivity_ = now;
+  if (s.screen_off || s.stealth) awakeUntil_ = now + window;   // a touch keeps it awake a while longer
+  if (now - lastTap_ < 250) return;
+  lastTap_ = now;
   int16_t x, y;
-  if (!set_.cal.valid()) return;
-  touchMap(set_.cal, kTargets, rx, ry, W, H, x, y);
-  if (set_.rot180 != set_.cal_rot) { x = W - 1 - x; y = H - 1 - y; }
+  if (!curCal().valid()) return;
+  mapTouch(rx, ry, x, y);
   onTap(x, y, now);
 }
 
 // ---------------------------------------------------------------------------
 // BOOT button: hold 3 s to switch display chip (escape hatch for a blank screen)
 
+#ifdef SS_V8
+static void pollBoot(uint32_t) {}
+#else
 static void pollBoot(uint32_t now) {
   static uint32_t downSince = 0;
   if (digitalRead(BOOT_BTN) == LOW) {
@@ -1618,6 +2383,7 @@ static void pollBoot(uint32_t now) {
     downSince = 0;
   }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Public
@@ -1626,6 +2392,14 @@ void begin(Preferences* prefs) {
   prefs_ = prefs;
   loadSettings();
   buildColors();
+#ifdef SS_V8
+  set_.board = BOARD_V8;
+  set_.touch_bus = TB_SHARED;
+  pinMode(T_CS, OUTPUT);
+  digitalWrite(T_CS, HIGH);
+  pinMode(V8_SD_CS, OUTPUT);   // the card shares the bus: keep it off it until it's mounted
+  digitalWrite(V8_SD_CS, HIGH);
+#else
   pinMode(BOOT_BTN, INPUT_PULLUP);
   pinMode(T_CS, OUTPUT);
   pinMode(T_IRQ, INPUT);
@@ -1641,12 +2415,13 @@ void begin(Preferences* prefs) {
     digitalWrite(p, HIGH);
   }
   if (set_.board == BOARD_32E) { pinMode(AMP_EN_32E, OUTPUT); digitalWrite(AMP_EN_32E, HIGH); }
+#endif
   startDisplay();
   Serial.printf("[cyd] display %s (id %06lX, %s), board %s, setup %s\n", chip_ == CHIP_ILI9341 ? "ILI9341" : "ST7789",
                 (unsigned long)chipId_, set_.chip != CHIP_AUTO ? "set" : chipGuessed_ ? "no answer, asking" : "detected",
-                set_.board == BOARD_32E ? "ESP32-32E" : set_.board == BOARD_2432 ? "ESP32-2432S028" : "not chosen",
+                set_.board == BOARD_V8 ? "Marauder V8" : set_.board == BOARD_32E ? "ESP32-32E" : set_.board == BOARD_2432 ? "ESP32-2432S028" : "not chosen",
                 set_.done ? "done" : "needed");
-  if (!set_.done || !set_.cal.valid()) {
+  if (!set_.done || !curCal().valid()) {
     fullSetup_ = true;
     if (chipGuessed_) go(S_CHIP);
     else startCalibration();
@@ -1661,10 +2436,11 @@ void bootStep(const char* what, const char* result, uint8_t ok) {
   if (!splash_ || splashLine_ >= 7) return;
   const int16_t y = 108 + splashLine_ * 14;
   ++splashLine_;
-  text(70, y, 1, MUTED, BG, what);
+  const int16_t x0 = portrait() ? 12 : 70, lead = portrait() ? 100 : 176;
+  text(x0, y, 1, MUTED, BG, what);
   // dotted leader, then the result: green = ok, amber = not there / attention, grey = info
-  for (int16_t x = 70 + (int16_t)strlen(what) * 6 + 4; x < 176; x += 4) tft->drawPixel(x, y + 6, DIM);
-  text(182, y, 1, ok == 1 ? OK : ok == 0 ? WARN : TEXT, BG, fit(result, 22));
+  for (int16_t x = x0 + (int16_t)strlen(what) * 6 + 4; x < lead; x += 4) tft->drawPixel(x, y + 6, DIM);
+  text(lead + 6, y, 1, ok == 1 ? OK : ok == 0 ? WARN : TEXT, BG, fit(result, colsFrom(lead + 6)));
 }
 
 void onDash(const Dash& d, uint32_t now) {
@@ -1699,6 +2475,14 @@ void onView(const uint8_t* p, size_t n, uint32_t now) {
 bool pendingCommand() { return cmdN_ > 0; }
 bool wantsUnpair() { return wantUnpair_; }
 
+bool takePairAction(PairAction& out) {
+  if (!pairActN_) return false;
+  out = pairAct_[0];
+  for (uint8_t i = 1; i < pairActN_; ++i) pairAct_[i - 1] = pairAct_[i];
+  --pairActN_;
+  return true;
+}
+
 bool takeCommand(DashCommand& out) {
   if (!cmdN_) return false;
   out = cmdQ_[0];
@@ -1708,12 +2492,25 @@ bool takeCommand(DashCommand& out) {
 }
 
 void loop(const NodeState& s, uint32_t now) {
+  lastPair_.pair_open = s.pair_open;
+  lastPair_.pair_left_s = s.pair_left_s;
+  lastPair_.my_id = s.my_id;          // the SCREEN page's taps go to the master for this board
+  lastPair_.screen_off = s.screen_off;
+  lastPair_.stealth = s.stealth;
+  lastPair_.screen_auto = s.screen_auto;
+  lastPair_.alert_wake = s.alert_wake;
   pollBoot(now);
   runSignals(now);
   // Boot screen: up until it has been shown a moment and the master answered (or 6 s)
   if (splash_) {
     static bool said = false;
-    if (s.paired && !said) { said = true; char b[24]; snprintf(b, sizeof(b), "joined %04X", s.master_id); bootStep("Cluster", b, 1); splashUntil_ = now + 700; }
+    if (s.paired && !said) {
+      said = true;
+      char b[24];
+      snprintf(b, sizeof(b), s.master_id == s.my_id ? "master %04X" : "joined %04X", s.master_id);
+      bootStep("Cluster", b, 1);
+      splashUntil_ = now + 700;
+    }
     if ((int32_t)(now - splashUntil_) < 0 || (!s.paired && !s.unpaired && now < 6000)) return;
     if (!said && !s.unpaired) bootStep("Cluster", "still looking", 0);
     splash_ = false;
@@ -1723,32 +2520,66 @@ void loop(const NodeState& s, uint32_t now) {
   static uint32_t lastTouch = 0;
   if (now - lastTouch >= 15) { lastTouch = now; pollTouch(s, now); }
 
-  // Identify takes over the screen (even when screens are off)
+  // Identify takes over the screen (even when it's asleep or in stealth)
   if (s.identify) {
+    if (asleep_) { asleep_ = false; panelSleep(false); }
     backlight(true);
     identifying_ = true;
     drawIdentify(s, now);
     return;
   }
-  if (identifying_) { identifying_ = false; redraw_ = true; forgetParts(); wasDark_ = false; }
+  if (identifying_) { identifying_ = false; redraw_ = true; forgetParts(); }
 
   const bool mainScreen = screen_ == S_DASH || screen_ == S_DEVICES || screen_ == S_DETAIL || screen_ == S_EVENTS || screen_ == S_NODES;
   // Keep asking for the open screen's data (a lost request, or the master restarted)
   if (viewWant_ != DV_NONE && s.paired && now - viewAskedMs_ > 4000) askView(viewWant_, viewOffset_, viewId_, now);
-  const bool dark = s.screen_off && (int32_t)(wakeUntil_ - now) <= 0 && mainScreen;
-  if (dark != wasDark_) {
-    wasDark_ = dark;
-    backlight(!dark);
-    if (!dark) { redraw_ = true; forgetParts(); }
+  (void)mainScreen;
+  // Screen sleep: SCREEN OFF / STEALTH (set here or on the master), auto-off, TURN OFF NOW.
+  // Never during setup, an open pairing window or an SD format.
+  {
+    stealth_ = s.stealth;
+    const bool forced = s.screen_off || s.stealth;
+    const uint32_t autoMs = screenAutoMs(s.screen_auto);
+    const uint32_t window = autoMs ? autoMs : 30000;
+    // Just started: on for one full window (auto-off's time, or 30 s set OFF), counted from
+    // the first screen after boot, so you see it come up before it goes dark. Not in stealth.
+    static bool bootWindow = false;
+    if (!bootWindow) { bootWindow = true; lastActivity_ = now; if (!s.stealth) awakeUntil_ = now + window; }
+    // A new alert can wake it (the master's "alerts wake screens"; never in stealth)
+    if (dash_.alert.seq != wakeSeq_) {
+      wakeSeq_ = dash_.alert.seq;
+      const bool wakes = !s.stealth && dashFresh(now) && dash_.alert.seq && dash_.alert.seq != ackedSeq_ &&
+                         (s.alert_wake == AW_ALL || (s.alert_wake == AW_CRITICAL && dash_.alert.level >= 2));
+      if (wakes) { sleepNow_ = false; lastActivity_ = now; awakeUntil_ = now + window; }
+    }
+    const bool busy = screen_ == S_CAL || screen_ == S_BOARD || screen_ == S_DISPLAY || screen_ == S_CHIP ||
+                      (screen_ == S_PAIR && s.pair_open) || s.sd == SD_FORMATTING;
+    bool sleep = false;
+    if (!busy) {
+      if (sleepNow_) sleep = true;
+      else if (forced) sleep = (int32_t)(awakeUntil_ - now) <= 0;
+      else if (autoMs) sleep = now - lastActivity_ > autoMs;
+    }
+    if (sleep != asleep_) {
+      asleep_ = sleep;
+      panelSleep(sleep);
+      if (sleep) { led(false, false, false); ledLevel_ = 0; }
+      else { redraw_ = true; forgetParts(); }
+      Serial.printf("[cyd] screen %s\n", sleep ? "off (hold a finger on it to wake)" : "on");
+    }
+    if (asleep_) return;
   }
-  if (dark) return;
 
   // A format started from the master's page: show it here too (the card is busy)
   if (s.sd == SD_FORMATTING && screen_ != S_SD && screen_ != S_CAL && screen_ != S_CHIP) go(S_SD);
   // A minute untouched on any other screen (settings, a list, the SD page after a format
   // from the master): back to the dashboard. Not during first-time setup or a format.
   const bool setupScreen = screen_ == S_CAL || screen_ == S_BOARD || screen_ == S_DISPLAY || screen_ == S_CHIP;
-  if (screen_ != S_DASH && !setupScreen && s.sd != SD_FORMATTING && (int32_t)(now - lastActivity_) > 60000) go(S_DASH);
+  if (screen_ != S_DASH && !setupScreen && !(screen_ == S_PAIR && s.pair_open) && s.sd != SD_FORMATTING && (int32_t)(now - lastActivity_) > 60000) {
+    const uint32_t idle = lastActivity_;
+    go(S_DASH);
+    lastActivity_ = idle;   // going back on its own isn't a touch: auto-off keeps counting
+  }
   static uint32_t lastDraw = 0;
   if (!redraw_ && now - lastDraw < 200) return;
   lastDraw = now;
@@ -1760,20 +2591,55 @@ void loop(const NodeState& s, uint32_t now) {
     case S_SETTINGS:
       if (pairConfirmUntil_ && (int32_t)(pairConfirmUntil_ - now) <= 0) { pairConfirmUntil_ = 0; redraw_ = true; }
       // The SD line: a new state right away, the count every few seconds
-      if (s.sd != sdShown_ || (s.sd_saved != sdSavedShown_ && now - sdDrawMs_ > 3000)) {
-        redraw_ = true;
-        sdDrawMs_ = now;
-      }
-      if (redraw_) { redraw_ = false; drawSettings(s, now); }
+      if (s.sd != sdShown_) redraw_ = true;   // a new state: the whole page
+      if (redraw_) { redraw_ = false; drawSettings(s, now); sdDrawMs_ = now; }
+      else if (s.sd_saved != sdSavedShown_ && now - sdDrawMs_ > 3000) { sdDrawMs_ = now; drawSettingsSd(s); }   // the count: its line
       break;
     case S_ALERTS: if (redraw_) { redraw_ = false; drawAlerts(); } break;
+    case S_PAIR: {
+      // Whole screen only when the list or its states change; the countdown and signal
+      // strengths are redrawn in place.
+      char key[96];
+      int o = snprintf(key, sizeof(key), "%u|%u", s.pair_open, s.n_cands);
+      for (uint8_t i = 0; i < s.n_cands && i < kPairRows && o < (int)sizeof(key) - 24; ++i)
+        o += snprintf(key + o, sizeof(key) - o, "|%04X%u%lu", s.cands[i].id, s.cands[i].state, (unsigned long)s.cands[i].code);
+      if (changed(P_BODY, key)) redraw_ = true;
+      if (redraw_) { redraw_ = false; drawPair(s, now); partHash_[P_LINE0] = 0; }
+      char live[64];
+      int l = snprintf(live, sizeof(live), "%u", s.pair_left_s);
+      for (uint8_t i = 0; i < s.n_cands && i < kPairRows && l < (int)sizeof(live) - 6; ++i) l += snprintf(live + l, sizeof(live) - l, "|%d", s.cands[i].rssi);
+      if (changed(P_LINE0, live)) drawPairLive(s);
+      break;
+    }
     case S_SD:
       if (sdConfirmUntil_ && (int32_t)(sdConfirmUntil_ - now) <= 0) { sdConfirmUntil_ = 0; redraw_ = true; }
-      if (s.sd != sdScrShown_ || (s.sd_saved != sdScrSaved_ && now - sdDrawMs_ > 3000)) { redraw_ = true; sdDrawMs_ = now; }
-      if (redraw_) { redraw_ = false; drawSd(s, now); }
+      if (s.sd != sdScrShown_) redraw_ = true;
+      if (redraw_) { redraw_ = false; drawSd(s, now); sdDrawMs_ = now; }
+      else if (s.sd == SD_LOGGING && s.sd != SD_FORMATTING && s.sd_saved != sdScrSaved_ && now - sdDrawMs_ > 3000) {
+        sdDrawMs_ = now;   // just the count, over itself
+        sdScrSaved_ = s.sd_saved;
+        char b[40];
+        snprintf(b, sizeof(b), "Logging: %-8lu saved", (unsigned long)s.sd_saved);
+        text(8, 36, 1, TEXT, BG, b);
+      }
       break;
     case S_DASH: drawDash(s, now); break;
     case S_DEVICES: case S_DETAIL: case S_EVENTS: case S_NODES: drawView(s, now); break;
+    case S_SCREEN: if (redraw_) { redraw_ = false; drawScreenPage(now); } break;
+    case S_NODE: {
+      // The buttons change when the master confirms a setting or a pending value lapses
+      static char lastKey[24] = "";
+      static bool hadNode = false;
+      const DashNode* n = selNode();
+      char key[24];
+      snprintf(key, sizeof(key), "%u|%u|%u", n ? nodeMode(*n, now) : 255, n ? nodeAuto(*n, now) : 255, n ? (n->flags & DN_ONLINE) : 255);
+      const bool changedKey = strcmp(key, lastKey) != 0;
+      if (changedKey) snprintf(lastKey, sizeof(lastKey), "%s", key);
+      const bool full = redraw_ || (n != nullptr) != hadNode;
+      hadNode = n != nullptr;
+      if (full || changedKey) { redraw_ = false; drawNodePage(now, full); }
+      break;
+    }
   }
 }
 
@@ -1796,6 +2662,14 @@ bool handleCommand(const String& line) {
     delay(200);
     ESP.restart();
   }
+  if (line == "cyd screen portrait" || line == "cyd screen landscape") {
+    set_.portrait = line.endsWith("portrait") ? 1 : 0;
+    saveSettings();
+    applyRotation();
+    if (!curCal().valid()) startCalibration(); else go(screen_);
+    Serial.printf("[cyd] screen %s\n", set_.portrait ? "portrait" : "landscape");
+    return true;
+  }
   if (line == "cyd beep") {  // speaker test
     playBeeps(millis());
     Serial.printf("[cyd] beep (board %s, amp pin %s)\n", set_.board == BOARD_32E ? "ESP32-32E" : "ESP32-2432S028",
@@ -1812,6 +2686,14 @@ bool handleCommand(const String& line) {
   return false;
 }
 
+#ifdef SS_V8
+void setBattery(uint8_t pct) { v8Batt_ = pct; }
+SPIClass& bus() { return tftSpi; }
+#endif
+
+#ifdef SS_V8
+uint8_t batteryPercent() { return v8Batt_; }
+#else
 uint8_t batteryPercent() {
   if (set_.board != BOARD_32E) return 255;
   static uint32_t last = 0;
@@ -1835,11 +2717,12 @@ uint8_t batteryPercent() {
   }
   return pct;
 }
+#endif
 
 void describe(Print& out) {
   out.printf(",\"cyd\":{\"chip\":\"%s\",\"id\":\"%06lX\",\"board\":\"%s\",\"setup\":%s}",
              chip_ == CHIP_ILI9341 ? "ili9341" : "st7789", (unsigned long)chipId_,
-             set_.board == BOARD_32E ? "32e" : set_.board == BOARD_2432 ? "2432s028" : "", set_.done ? "true" : "false");
+             set_.board == BOARD_V8 ? "v8" : set_.board == BOARD_32E ? "32e" : set_.board == BOARD_2432 ? "2432s028" : "", set_.done ? "true" : "false");
   out.printf(",\"sd\":\"%s\",\"sd_mb\":%lu,\"sd_saved\":%lu", sdStateName(cydsd::state()), (unsigned long)cydsd::cardMB(),
              (unsigned long)cydsd::saved());
   if (cydsd::formatResult()[0]) {
@@ -1861,10 +2744,17 @@ void setup(uint8_t board, bool done) {
 }
 void go(int s) { go((Screen)s); forgetParts(); }
 void sdConfirm(uint32_t until) { sdConfirmUntil_ = until; redraw_ = true; }
-Adafruit_SPITFT* display() { return tft; }
+Adafruit_SPITFT* display() { return lcd_; }
 void tap(int16_t x, int16_t y, uint32_t now) { onTap(x, y, now); }
 void calStep(uint8_t step, bool failed) { calStep_ = step; calFailed_ = failed; redraw_ = true; }
 void night(bool on) { set_.night = on; buildColors(); redraw_ = true; forgetParts(); }
+void orient(bool p) {
+  set_.portrait = p;
+  const int16_t raw[3][2] = {{400, 500}, {3600, 520}, {410, 3500}};
+  touchCalibrate(raw, set_.cal_p);
+  applyRotation();
+  redraw_ = true;
+}
 }  // namespace preview
 #endif
 

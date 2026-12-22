@@ -215,6 +215,21 @@ void MasterPair::joined(const uint8_t mac[6]) {
   if (c && c->accepted) c->used = false;
 }
 
+size_t MasterPair::list(View* out, size_t max) const {
+  size_t n = 0;
+  for (auto& c : c_) {
+    if (!c.used || n >= max) continue;
+    View& v = out[n++];
+    memcpy(v.mac, c.mac, 6);
+    v.id = nodeIdFromMac(c.mac);
+    v.hw = c.req.hw;
+    v.rssi = c.rssi;
+    v.state = c.accepted ? 2 : c.offered ? 1 : 0;
+    v.code = c.offered ? c.secret.code : 0;
+  }
+  return n;
+}
+
 void MasterPair::status(Print& out, uint32_t now) const {
   if (!active(now)) {
     bool any = false;

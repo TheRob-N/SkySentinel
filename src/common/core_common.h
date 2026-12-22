@@ -58,7 +58,8 @@ void emitAccessPointGroup(const DeviceTable& table, uint32_t id, uint32_t now_ms
 // while "probes on" (the web page's opt-in setting), in memory, never logged.
 void applyName(DeviceTable& table, const Name& n, uint32_t now_ms);
 extern bool g_probesOn;
-extern uint32_t g_listWindowMs;   // LIVE DEVICES: heard within this long ("list window <s>")
+extern uint32_t g_listWindowMs;   // LIVE DEVICES: heard within this long ("list window <s>", 0 = session)
+extern uint8_t g_listCat;         // LIVE DEVICES: one category only ("list cat <name>"), 0xFF = all
 // {"t":"info","id":..,"wps":"..","probes":[["ssid",age_s],...]}: the extras for the
 // web page's device detail window ("info <id>").
 void emitDeviceInfo(const DeviceTable& table, uint32_t id, uint32_t now_ms);
@@ -68,6 +69,7 @@ void emitFollow(const DeviceTable& table, const FollowAlert& a);
 // Returns true if the line was one of them.
 bool handleCommonCommand(const String& line);
 // Human-readable table of devices seen in the last minute.
-void dumpDevices(const DeviceTable& table, uint32_t now_ms);
+// Heard within window_ms (0 = everything in the table).
+void dumpDevices(const DeviceTable& table, uint32_t now_ms, uint32_t window_ms = 60000);
 
 }  // namespace ss

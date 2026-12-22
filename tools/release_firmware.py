@@ -23,6 +23,7 @@ BUILDS = [
     ("cyd", "CYD / ESP32-32E (Classic node + touch dashboard)"),
     ("heltec", "Heltec Wireless Tracker (LoRa node)"),
     ("tembed", "LilyGO T-Embed CC1101 (sub-GHz node)"),
+    ("stamp", "M5Stack Stamp-C5 (node)"),
 ]
 
 

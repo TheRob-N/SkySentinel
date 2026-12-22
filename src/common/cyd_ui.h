@@ -13,11 +13,26 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <SPI.h>
 
 #include "ss_proto.h"
 
 namespace ss {
 namespace cyd {
+
+// A node asking to join (master with a screen: the V8). state: 0 = too far, 1 = ready
+// (code shown, ACCEPT works), 2 = accepted, joining.
+struct PairCand {
+  uint8_t mac[6] = {0};
+  uint16_t id = 0;
+  uint8_t hw = 0;
+  int8_t rssi = -127;
+  uint8_t state = 0;
+  uint32_t code = 0;
+};
+// A tap on the PAIR screen for the master to act on
+enum PairActionKind : uint8_t { PA_NONE = 0, PA_OPEN, PA_CLOSE, PA_ACCEPT, PA_IGNORE };
+struct PairAction { uint8_t kind = PA_NONE; uint8_t mac[6] = {0}; };
 
 // What the node itself is doing, for the header, footer and "no master" screen.
 struct NodeState {
@@ -33,7 +48,10 @@ struct NodeState {
   bool classic_on = false;
   const char* label = "";
   bool identify = false;        // master asked "which one is this?"
-  bool screen_off = false;      // master turned node screens off (a tap wakes it for 30 s)
+  bool screen_off = false;      // screen set off (a held touch wakes it for a while)
+  bool stealth = false;         // off, LED dark, no beeps, alerts don't wake it (a held touch still does)
+  uint8_t screen_auto = 0;      // ScreenAuto: off after so long untouched
+  uint8_t alert_wake = 1;       // AlertWake: which alerts wake it
   bool unpaired = false;        // no cluster key: show how to pair
   bool pair_offer = false;      // a master offered: show the code
   uint32_t pair_code = 0;
@@ -42,6 +60,11 @@ struct NodeState {
   uint8_t gps_sats = 0;
   uint8_t sd = 0;               // SdState: the SD card log
   uint32_t sd_saved = 0;
+  // Master with a screen (V8): pairing window and the nodes asking to join
+  bool pair_open = false;
+  uint16_t pair_left_s = 0;
+  const PairCand* cands = nullptr;
+  uint8_t n_cands = 0;
 };
 
 void begin(Preferences* prefs);
@@ -58,10 +81,19 @@ bool takeCommand(DashCommand& out);
 bool pendingCommand();
 // SETTINGS > Pair with a master (confirmed): the node should forget its master.
 bool wantsUnpair();
-// Serial: "cyd setup" | "cyd driver auto|ili9341|st7789" | "cyd invert on|off|auto"
+// Master with a screen: OPEN / CLOSE / ACCEPT / IGNORE tapped on the PAIR screen
+bool takePairAction(PairAction& out);
+// Serial: "cyd setup" | "cyd driver auto|ili9341|st7789" | "cyd invert on|off|auto" |
+// "cyd screen landscape|portrait"
 bool handleCommand(const String& line);
 // Battery on the ESP32-32E (255 = none, 254 = probably on USB). Other boards: 255.
 uint8_t batteryPercent();
+#ifdef SS_V8
+// Marauder V8 (the master's own screen): the battery comes from the fuel gauge, and the
+// SD card shares the display's SPI bus. wantsUnpair() means "open pairing" there.
+void setBattery(uint8_t pct);
+SPIClass& bus();
+#endif
 // Short description for the status JSON: "ili9341" / "st7789", board, setup state.
 void describe(Print& out);
 

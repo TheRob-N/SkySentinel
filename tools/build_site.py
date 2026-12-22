@@ -34,9 +34,10 @@ BUILDS = [
     ("cyd", "CYD / ESP32-32E"),
     ("classic", "ESP32-WROOM-32 DevKit"),
     ("tembed", "LilyGO T-Embed CC1101"),
+    ("stamp", "M5Stack Stamp-C5"),
 ]
 SKIP_DIRS = {".pio", ".git", "dist", "__pycache__", ".vscode"}
-SKIP_FILES = {"webui_gz.h", "test_bin"}
+SKIP_FILES = {"webui_gz.h", "test_bin", "IDEAS-PRIVATE.md"}   # private notes stay off the website
 
 
 def sha256(path):

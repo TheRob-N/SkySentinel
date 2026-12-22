@@ -51,6 +51,9 @@ uint8_t batteryPercent();
 // Jog wheel and buttons; call every loop. Turning flips pages, the BACK key turns the
 // screen off and on.
 void tick(uint32_t now_ms);
+// The master's screen rules for this node: OFF / STEALTH (a button wakes it a while),
+// auto-off (ScreenAuto; wins over this board's own), which alerts wake it (AlertWake).
+void setRules(bool off, bool stealth, uint8_t screen_auto, uint8_t alert_wake);
 // The ALERTS page: the master's summary (MSG_DASH) and recent events (MSG_DASH_VIEW).
 void onDash(const Dash& d);
 void onEvents(const DashEvents& e);

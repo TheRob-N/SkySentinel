@@ -10,18 +10,31 @@
 #include <sys/stat.h>
 
 #include "sd_format.h"
+#ifdef SS_V8
+#include "cyd_ui.h"
+#endif
 #include "ss_gps.h"
 
 namespace ss {
 namespace cydsd {
 
+#ifdef SS_V8
+// Marauder V8: the card shares the display's SPI bus (cyd::bus()), chip select 10.
+static constexpr int kCs = 10;
+#define sdSpi (cyd::bus())
+static constexpr const char* kPinsText = "CS 10 on the display bus";
+#else
 static constexpr int kSck = 18, kMiso = 19, kMosi = 23, kCs = 5;
+static constexpr const char* kPinsText = "pins 18/19/23/5";
+#endif
 static constexpr uint32_t kRetryMs = 30000;   // no card: look again this often (mounting stalls the screen briefly)
 static constexpr uint32_t kFlushMs = 3000;
 static constexpr size_t kMaxPending = 8192;   // card busy or missing: keep this much, then drop
 static constexpr const char* kDir = "/SkySentinel";
 
+#ifndef SS_V8
 static SPIClass sdSpi(VSPI);
+#endif
 static uint8_t state_ = SD_NO_CARD;
 static bool mounted_ = false;
 static uint32_t lastTry_ = 0, lastFlush_ = 0;
@@ -72,9 +85,20 @@ static bool mount() {
     state_ = SD_NO_CARD; cardMB_ = 0; return false;
   }
   // The card is only talked to when mounting (sdcard_type() says CARD_NONE until then).
-  if (!sdcard_mount(pdrv_, kMount, 3, false)) {
+  bool ok = sdcard_mount(pdrv_, kMount, 3, false);
+  // The V8 at power-up: the card answers but the first mount fails, then mounts fine 30 s
+  // later (the boot screen said "unformatted"). One more go, slower, before calling it that.
+  if (!ok && sdcard_type(pdrv_) != CARD_NONE) {
+    sdcard_uninit(pdrv_);
+    delay(100);
+    pdrv_ = sdcard_init(kCs, &sdSpi, 4000000);
+    if (pdrv_ == 0xFF) { state_ = SD_NO_CARD; cardMB_ = 0; return false; }
+    ok = sdcard_mount(pdrv_, kMount, 3, false);
+    if (ok) Serial.println("[sd] mounted on the second try (4 MHz)");
+  }
+  if (!ok) {
     if (sdcard_type(pdrv_) == CARD_NONE) {   // it never answered
-      if (lastFail != 2) Serial.println("[sd] no card answers (pins 18/19/23/5): none inserted, or not seated");
+      if (lastFail != 2) Serial.printf("[sd] no card answers (%s): none inserted, or not seated\n", kPinsText);
       lastFail = 2;
       sdcard_uninit(pdrv_); pdrv_ = 0xFF;
       state_ = SD_NO_CARD; cardMB_ = 0; return false;
@@ -84,7 +108,7 @@ static bool mount() {
                   ? (uint32_t)((uint64_t)sectors * sdcard_sector_size(pdrv_) / (1024ULL * 1024ULL)) : 0;
     // The card is there but has no FAT file system: cards over 32 GB come as exFAT,
     // which this can't read. FORMAT fixes it.
-    if (lastFail != 3) Serial.printf("[sd] %lu MB card found, but it isn't FAT32 (exFAT?): format it on the CYD (SETTINGS > SD) or a computer\n", (unsigned long)cardMB_);
+    if (lastFail != 3) Serial.printf("[sd] %lu MB card found, but it isn't FAT32 (exFAT?): format it on the CYD (SETTINGS > SD CARD) or a computer\n", (unsigned long)cardMB_);
     lastFail = 3;
     sdcard_uninit(pdrv_); pdrv_ = 0xFF;
     state_ = SD_UNFORMATTED;
@@ -142,7 +166,9 @@ static void flush() {
 void begin() {
   pinMode(kCs, OUTPUT);
   digitalWrite(kCs, HIGH);
-  sdSpi.begin(kSck, kMiso, kMosi, kCs);
+#ifndef SS_V8
+  sdSpi.begin(kSck, kMiso, kMosi, kCs);   // the V8's bus is already up (cyd::begin)
+#endif
   if (!mount()) Serial.println("[sd] no card (logging starts when one is put in)");
   lastTry_ = millis();
 }

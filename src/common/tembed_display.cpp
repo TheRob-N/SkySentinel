@@ -276,6 +276,19 @@ void setOn(bool on) {
 bool isOn() { return on_; }
 uint8_t batteryPercent() { return tembed::batteryPercent(); }
 
+// The master's screen rules (2.2.1): OFF / STEALTH (a button wakes it a while), auto-off,
+// which alerts wake it. STEALTH also keeps the LED ring dark.
+static bool rOff_ = false, rStealth_ = false;
+static uint8_t rAuto_ = SA_NEVER, rWake_ = AW_CRITICAL;
+static uint32_t lastInput_ = 0;
+static bool offByTimeout_ = false;   // dark by a timeout or the master: the first button only wakes it
+void setRules(bool off, bool stealth, uint8_t screenAuto, uint8_t alertWake) {
+  const bool was = rOff_ || rStealth_, now = off || stealth;
+  rOff_ = off; rStealth_ = stealth; rAuto_ = screenAuto < SA_COUNT ? screenAuto : SA_NEVER; rWake_ = alertWake;
+  if (now && !was && on_) { setOn(false); offByTimeout_ = true; }   // dark now, a button wakes it
+  if (!now && was && !on_) { setOn(true); offByTimeout_ = false; }  // back on
+}
+
 // ---------------------------------------------------------------------------
 // ALERTS: what the master sends (HBW_ALERTS in the heartbeat asks for it).
 static Dash dash_;
@@ -289,10 +302,17 @@ static bool alertLedHeld_ = false;    // ... or until a button is pressed (Alert
 void onDash(const Dash& d) {
   const uint32_t now = millis();
   // A new alert (not one that was already showing when this board joined) lights the ring.
-  if (alertSeqKnown_ && d.alert.seq && d.alert.seq != alertSeqSeen_ && d.alert.level >= 2 && d.alert.age_s < 60) {
+  if (alertSeqKnown_ && d.alert.seq && d.alert.seq != alertSeqSeen_ && d.alert.level >= 2 && d.alert.age_s < 60 && !rStealth_) {
     const uint32_t ms = kAlertFlashMs[set_.alertFlash];
     alertLedHeld_ = ms == 0;
     alertLedUntil_ = now + (ms ? ms : 1);
+  }
+  // ... and wakes a dark screen, if the master says this kind does (never in stealth)
+  if (alertSeqKnown_ && d.alert.seq && d.alert.seq != alertSeqSeen_ && d.alert.age_s < 60 && !rStealth_ && !on_ &&
+      (rWake_ == AW_ALL || (rWake_ == AW_CRITICAL && d.alert.level >= 2))) {
+    setOn(true);
+    lastInput_ = now;
+    offByTimeout_ = false;
   }
   alertSeqSeen_ = d.alert.seq;
   alertSeqKnown_ = true;
@@ -627,7 +647,7 @@ static void drawList(uint8_t count, RowFn drawRow) {
 }
 
 static void drawSettingsMenu() {
-  menuHeader("SETTINGS", "press: change  BACK: done");
+  menuHeader("SETTINGS", "press: change  BACK: done  v" SS_RELEASE);
   drawList(SI_COUNT, [](Adafruit_GFX& d, uint8_t k, int ly, bool sel, uint16_t bg) {
     char label[32], value[24];
     int swatch;
@@ -1166,6 +1186,11 @@ static void ledTick(uint32_t now) {
   }
   if (total != burstsSeen) { burstsSeen = total; flashUntil = now + 150; }
   const uint8_t lv = ledLevel();
+  // STEALTH: the ring stays dark (a LED test from SETTINGS and FOXHUNT still show)
+  if (rStealth_ && menu_ != M_HUNTING && (int32_t)(ledTestUntil_ - now) <= 0) {
+    if (shown != 0) { shown = 0; ring.clear(); ring.show(); }
+    return;
+  }
   // FOXHUNT: the ring is the meter: more LEDs as it gets louder (-100 to -40 dBm), blue to red
   if (menu_ == M_HUNTING && (int32_t)(ledTestUntil_ - now) <= 0) {
     uint32_t age = 0;
@@ -1218,8 +1243,10 @@ static void leaveMenu() {
 
 void tick(uint32_t now) {
   static int16_t last = 0;
-  static uint32_t lastDraw = 0, keyAt = 0, backAt = 0, lastInput = 0;
-  static bool keyWas = false, backWas = false, backHeld = false, keyHeld = false, offByTimeout = false;
+  static uint32_t lastDraw = 0, keyAt = 0, backAt = 0;
+  static bool keyWas = false, backWas = false, backHeld = false, keyHeld = false;
+  uint32_t& lastInput = lastInput_;
+  bool& offByTimeout = offByTimeout_;
   bool input = false;
   // Asleep by the timeout: the first touch only wakes the screen.
   auto wake = [&]() -> bool {
@@ -1315,8 +1342,12 @@ void tick(uint32_t now) {
     alertLedUntil_ = now;
   }
 
-  // Screen timeout (never in a menu or while hunting).
-  if (on_ && !menu_ && kTimeoutMs[set_.timeout] && now - lastInput > kTimeoutMs[set_.timeout]) {
+  // Screen timeout (never in a menu or while hunting). Set OFF / STEALTH on the master: dark
+  // again a while after a button woke it; its auto-off from the master wins over this board's.
+  const bool forced = rOff_ || rStealth_;
+  const uint32_t masterAuto = screenAutoMs(rAuto_);
+  const uint32_t limit = forced ? (masterAuto ? masterAuto : 30000) : masterAuto ? masterAuto : kTimeoutMs[set_.timeout];
+  if (on_ && !menu_ && limit && now - lastInput > limit) {
     setOn(false);
     offByTimeout = true;
   }

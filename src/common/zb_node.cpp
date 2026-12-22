@@ -65,14 +65,16 @@ bool supported() { return true; }
 
 bool begin() {
   if (ready_) return true;
-  if (esp_ieee802154_enable() != ESP_OK) return false;
+  // The callbacks have to be registered while the radio is still off (ESP-IDF 5.5
+  // refuses them afterwards: "should be called when the subsystem is disabled").
   esp_ieee802154_event_cb_list_t cbs;
   memset(&cbs, 0, sizeof(cbs));
   cbs.rx_done_cb = onRx;
   if (esp_ieee802154_event_callback_list_register(cbs) != ESP_OK) {
-    esp_ieee802154_disable();
-    return false;
+    esp_ieee802154_disable();   // something had it up already: take it down and try once more
+    if (esp_ieee802154_event_callback_list_register(cbs) != ESP_OK) return false;
   }
+  if (esp_ieee802154_enable() != ESP_OK) return false;
   esp_ieee802154_set_promiscuous(true);
   esp_ieee802154_set_rx_when_idle(false);
   esp_ieee802154_sleep();

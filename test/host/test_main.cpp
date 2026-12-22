@@ -148,7 +148,7 @@ static void testCrcAndFrames() {
   c.channel_mask = kMaskAll; c.dwell_ms = 150; c.report_ms = 800; c.rssi_floor = -88; c.ble_duty_pct = 35;
   c.node_flags = NF_DISPLAY_OFF;
   pl = encodeConfig(c, payload, sizeof(payload));
-  CHECK_EQ(pl, 24u);  // 18 + node_flags + empty name + LoRa mode/slot + categories 16+
+  CHECK_EQ(pl, 26u);  // 18 + node_flags + empty name + LoRa mode/slot + categories 16+ + screen 2
   Config c2;
   CHECK(decodeConfig(payload, pl, c2));
   CHECK_EQ(c2.node_flags, NF_DISPLAY_OFF);
@@ -157,14 +157,31 @@ static void testCrcAndFrames() {
     strcpy(named.label, "Truck rear");
     uint8_t nb[kMaxConfigSize];
     const size_t nl = encodeConfig(named, nb, sizeof(nb));
-    CHECK_EQ(nl, 34u);                                       // 18 + flags + len + 10 + LoRa 2 + cats 2
+    CHECK_EQ(nl, 36u);                                       // 18 + flags + len + 10 + LoRa 2 + cats 2 + screen 2
     Config back;
     CHECK(decodeConfig(nb, nl, back));
     CHECK(strcmp(back.label, "Truck rear") == 0 && back.node_flags == NF_DISPLAY_OFF);
-    CHECK(!decodeConfig(nb, nl - 5, back));                  // name cut short
+    CHECK(!decodeConfig(nb, nl - 9, back));                  // name cut short
     Config longest = c;
     memset(longest.label, 'x', kMaxLabel);
     CHECK_EQ(encodeConfig(longest, nb, sizeof(nb)), kMaxConfigSize);
+  }
+  {   // screen auto-off, alert wake and stealth (2.2.1)
+    Config sc = c;
+    sc.node_flags = NF_STEALTH | NF_DISPLAY_OFF; sc.screen_auto = SA_5MIN; sc.alert_wake = AW_NONE;
+    uint8_t sb[kMaxConfigSize];
+    const size_t sl = encodeConfig(sc, sb, sizeof(sb));
+    Config sback;
+    CHECK(decodeConfig(sb, sl, sback));
+    CHECK_EQ(sback.node_flags, (uint8_t)(NF_STEALTH | NF_DISPLAY_OFF));
+    CHECK_EQ(sback.screen_auto, (uint8_t)SA_5MIN);
+    CHECK_EQ(sback.alert_wake, (uint8_t)AW_NONE);
+    Config pre;   // from a master before them: never off, critical alerts wake
+    CHECK(decodeConfig(sb, sl - 2, pre));
+    CHECK_EQ(pre.screen_auto, (uint8_t)SA_NEVER);
+    CHECK_EQ(pre.alert_wake, (uint8_t)AW_CRITICAL);
+    CHECK_EQ(screenAutoMs(SA_30S), 30000u);
+    CHECK_EQ(screenAutoMs(SA_NEVER), 0u);
   }
   {
     Config old;  // 18-byte config from an older master: flags default to 0
@@ -541,8 +558,18 @@ static void testBle() {
   CHECK_EQ(classifyBle(parseAdv(smart, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_SMARTTAG);
   Adv tile; tile.ad(0x03, {0xED, 0xFE});
   CHECK_EQ(classifyBle(parseAdv(tile, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_TILE);
-  Adv fmdn; fmdn.ad(0x16, {0xAA, 0xFE, 0x41, 0x00});
-  CHECK_EQ(classifyBle(parseAdv(fmdn, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_GOOGLE_FMDN);
+  Adv fmdn; fmdn.ad(0x16, {0xAA, 0xFE, 0x41, 0x00});   // 0x41: unwanted-tracking protection mode
+  CHECK_EQ(classifyBle(parseAdv(fmdn, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_GOOGLE_FMDN_SEPARATED);
+  Adv fmdn40; fmdn40.ad(0x16, {0xAA, 0xFE, 0x40, 0x00});
+  CHECK_EQ(classifyBle(parseAdv(fmdn40, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_GOOGLE_FMDN);
+  CHECK_EQ(trackerOwner(SIG_GOOGLE_FMDN), (uint8_t)TO_NEAR_OWNER);
+  CHECK_EQ(trackerOwner(SIG_GOOGLE_FMDN_SEPARATED), (uint8_t)TO_SEPARATED);
+  CHECK_EQ(trackerOwner(SIG_FINDMY_SEPARATED), (uint8_t)TO_SEPARATED);
+  CHECK_EQ(trackerOwner(SIG_TILE), (uint8_t)TO_UNKNOWN);
+  Adv dultSep; dultSep.ad(0x16, {0xB2, 0xFC, 0x02, 0x00});    // DULT: network 2, near-owner bit clear
+  CHECK_EQ(classifyBle(parseAdv(dultSep, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_DULT_SEPARATED);
+  Adv dultNear; dultNear.ad(0x16, {0xB2, 0xFC, 0x02, 0x01});  // near-owner bit set
+  CHECK_EQ(classifyBle(parseAdv(dultNear, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_DULT_NEAR_OWNER);
   Adv tile2; tile2.ad(0x03, {0x84, 0xFD});
   CHECK_EQ(classifyBle(parseAdv(tile2, {0xC1, 1, 2, 3, 4, 5}, SS_ADDR_RANDOM)).sig_id, SIG_TILE);
   Adv chip1; chip1.ad(0x03, {0x33, 0xFE});
@@ -2174,7 +2201,7 @@ static void testLora() {
   lc.lora_slot = 33;
   ln = encodeConfig(lc, lb, sizeof(lb));
   CHECK(decodeConfig(lb, ln, ld) && ld.lora_mode == LM_LONGFAST && ld.lora_slot == 33);
-  CHECK(decodeConfig(lb, ln - 4, ld) && ld.lora_mode == LM_AUTO && ld.lora_slot == 0);
+  CHECK(decodeConfig(lb, ln - 6, ld) && ld.lora_mode == LM_AUTO && ld.lora_slot == 0);
   {
     // Categories past 16 (2.1.6): the high half rides last; a master from before it means "on"
     Config cc;
@@ -2183,7 +2210,7 @@ static void testLora() {
     const size_t cn = encodeConfig(cc, cb, sizeof(cb));
     Config cd;
     CHECK(decodeConfig(cb, cn, cd) && cd.category_mask == cc.category_mask);
-    CHECK(decodeConfig(cb, cn - 2, cd) && (cd.category_mask & catBit(CAT_CAMERA)) &&
+    CHECK(decodeConfig(cb, cn - 4, cd) && (cd.category_mask & catBit(CAT_CAMERA)) &&
           (cd.category_mask & 0xFFFFu) == (cc.category_mask & 0xFFFFu));
     cc.category_mask = kAllCategoriesMask;
     CHECK(decodeConfig(cb, encodeConfig(cc, cb, sizeof(cb)), cd) && cd.category_mask == kAllCategoriesMask);
@@ -2268,7 +2295,18 @@ static void testDashViews() {
   len = encodeDashDetail(dd, buf, sizeof(buf));
   CHECK(decodeDashDetail(buf, len, db) && !db.found && db.id == 999999);
   DashDetail bigd; bigd.found = true; memset(bigd.sig, 's', kDashText); memset(bigd.name, 'n', kMaxName);
-  CHECK(encodeDashDetail(bigd, buf, sizeof(buf)) > 0);
+  bigd.ask = AS_ANSWERED; memset(bigd.ask_maker, 'm', kDashAskText); memset(bigd.ask_model, 'o', kDashAskText);
+  memset(bigd.ask_fw, 'f', kDashAskFw); bigd.ask_batt = 80; bigd.ask_svcs = 5;
+  len = encodeDashDetail(bigd, buf, sizeof(buf));
+  CHECK(len > 0 && len <= kMaxPayload);   // fits one link frame
+  CHECK(decodeDashDetail(buf, len, db) && db.ask == AS_ANSWERED && db.ask_batt == 80 && db.ask_svcs == 5 &&
+        strlen(db.ask_model) == kDashAskText && db.ask_fw[0] == 'f');
+  // an older master's detail (no ASK byte) still reads
+  dd = DashDetail(); dd.found = true; snprintf(dd.sig, sizeof(dd.sig), "x");
+  len = encodeDashDetail(dd, buf, sizeof(buf));
+  CHECK(decodeDashDetail(buf, len - 1, db) && db.found && db.ask == AS_NONE);
+  dd.ask = AS_NO_ANSWER; len = encodeDashDetail(dd, buf, sizeof(buf));
+  CHECK(decodeDashDetail(buf, len, db) && db.ask == AS_NO_ANSWER);
 
   // Events: history keeps everything, newest first, wraps at kHistory
   DashAlerts al;
@@ -2309,6 +2347,40 @@ static void testDashViews() {
   DashCommand vb;
   CHECK(decodeDashCommand(buf, encodeDashCommand(vc, buf, sizeof(buf)), vb));
   CHECK(vb.cmd == DC_VIEW && vb.arg == DV_DETAIL && vb.offset == 12 && vb.id == 0xABCDEF);
+  {   // RING: from a dashboard (device id), to a node (6 raw address bytes), its answer
+    {
+      DashCommand ac{DC_ASK, 0, 0, 7654321}, ab;
+      uint8_t cb[16];
+      const size_t al = encodeDashCommand(ac, cb, sizeof(cb));
+      CHECK(al > 0 && decodeDashCommand(cb, al, ab) && ab.cmd == DC_ASK && ab.id == 7654321u);
+    }
+    DashCommand rc{DC_RING, 0, 0, 1234567}, rb;
+    CHECK(decodeDashCommand(buf, encodeDashCommand(rc, buf, sizeof(buf)), rb));
+    CHECK_EQ(rb.cmd, (uint8_t)DC_RING); CHECK_EQ(rb.id, 1234567u);
+    NodeCommand nc;
+    nc.cmd = NC_RING; nc.arg = 1; nc.len = 6;
+    const uint8_t mac[6] = {0xD9, 0x00, 0x01, 0x00, 0x2B, 0xED};   // zero bytes in the middle survive
+    memcpy(nc.text, mac, 6);
+    uint8_t cb[32];
+    NodeCommand nb;
+    CHECK(decodeCommand(cb, encodeCommand(nc, cb, sizeof(cb)), nb));
+    CHECK_EQ(nb.cmd, (uint8_t)NC_RING); CHECK_EQ(nb.arg, 1); CHECK_EQ(nb.len, 6);
+    CHECK(memcmp(nb.text, mac, 6) == 0);
+    Event ev;
+    ev.type = EV_RING; ev.channel = RING_REFUSED; ev.count = RK_AIRTAG; memcpy(ev.src, mac, 6);
+    Event eb;
+    CHECK(decodeEvent(cb, encodeEvent(ev, cb, sizeof(cb)), eb));
+    CHECK_EQ(eb.type, (uint8_t)EV_RING); CHECK_EQ(eb.channel, (uint8_t)RING_REFUSED); CHECK_EQ(eb.count, (uint16_t)RK_AIRTAG);
+    CHECK(strcmp(ringResultName(RING_RINGING), "ringing") == 0);
+  }
+  {   // LOCATE / stealth from a dashboard carry the node id
+    DashCommand ic{DC_NODE_SCREEN, 0, 0, 0xBA30}, ib;
+    CHECK(decodeDashCommand(buf, encodeDashCommand(ic, buf, sizeof(buf)), ib));
+    CHECK_EQ(ib.cmd, (uint8_t)DC_NODE_SCREEN); CHECK_EQ(ib.arg, 0); CHECK_EQ(ib.id, 0xBA30u);
+    DashCommand lc{DC_IDENTIFY, 0, 0, 0x9FC4}, lb;
+    CHECK(decodeDashCommand(buf, encodeDashCommand(lc, buf, sizeof(buf)), lb));
+    CHECK_EQ(lb.cmd, (uint8_t)DC_IDENTIFY); CHECK_EQ(lb.id, 0x9FC4u);
+  }
   DashCommand tc{DC_TOGGLE_CAT, CAT_DRONE, 0, 0};
   CHECK_EQ(encodeDashCommand(tc, buf, sizeof(buf)), 2u);
 }
@@ -3009,7 +3081,7 @@ static void testDeviceIndex() {
     }
   }
   CHECK(ok);
-  CHECK(t.used() >= 256u - 256u / 64 && t.used() <= 256u);   // full (a batch of freed slots may wait on hand)
+  CHECK(t.used() >= 256u - 256u / 16 && t.used() <= 256u);   // full (a batch of freed slots may wait on hand)
   {
     size_t real = 0;
     for (auto& d : st) if (d.used) ++real;
@@ -3340,6 +3412,22 @@ static void testDetectionSources() {
     // Receiver gone quiet: not jamming
     GpsSnap off;
     for (int i = 0; i < 60; ++i, t += 1000) CHECK(!dim.update(off, t, ev));
+  }
+  {
+    // A weak fix (2 satellites) whose clock jumps when it reacquires: not spoofing, and
+    // the first strong fix after it starts the comparison afresh.
+    GpsWatch w;
+    Event ev;
+    GpsSnap s;
+    s.alive = true; s.state = GPS_FIX_2D; s.tracked = 3; s.used = 2; s.top4 = 0; s.spread = 0;
+    s.has_utc = true;
+    uint32_t t = 1000;
+    for (int i = 0; i < 5; ++i, t += 1000) { s.utc = 1795000000 + t / 1000; CHECK(!w.update(s, t, ev)); }
+    s.utc = 1795000000 + t / 1000 + 6; CHECK(!w.update(s, t, ev)); t += 1000;
+    s.used = 6; s.tracked = 8; s.state = GPS_FIX_3D;
+    for (int i = 0; i < 5; ++i, t += 1000) { s.utc = 1795000000 + t / 1000 + 6; CHECK(!w.update(s, t, ev)); }
+    s.utc = 1795000000 + t / 1000 + 60;
+    CHECK(w.update(s, t, ev) && ev.channel == SPOOF_CLOCK);   // a strong fix still trips it
   }
   {
     // Spoofing: a 40 km jump in 2 s; a clock jump; a flat sky; impossibly strong

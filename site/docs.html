@@ -75,7 +75,9 @@
         addresses; Flock Raven gunshot sensors by their Bluetooth services. A Wi-Fi chip from a maker Flock also uses only counts as a possible
         camera when it runs an access point (laptops with the same chip don't).</li>
       <li><b>Body cams:</b> Axon / TASER, Motorola Solutions and WatchGuard, Digital Ally, Utility BodyWorn, Zepcam.</li>
-      <li><b>Trackers:</b> Apple AirTags and Find My tags (alert when separated from their owner), Samsung SmartTags, Tile, Chipolo, Google Find Hub tags.</li>
+      <li><b>Trackers:</b> Apple AirTags and Find My tags, Samsung SmartTags, Tile, Chipolo, Google Find Hub tags and the Apple / Google standard.
+        Most say whether they're near their owner or away from them; one away from its owner (the case when one is hidden on you) raises a red alert.
+        <b>RING</b> makes a tracker play its sound so you can find it; trackers only ring when they're away from their owner.</li>
       <li><b>Camera glasses:</b> Ray-Ban and Oakley Meta, Snap Spectacles, Vuzix.</li>
       <li><b>Drones:</b> FAA Remote ID over Bluetooth and Wi-Fi, decoded: serial or registration number, aircraft type, position with a map link,
         height, speed and heading, the pilot's position and how far it is from the drone, and the operator's description. Also DJI DroneID,
@@ -140,7 +142,7 @@
       for a board that ran other firmware (Meshtastic, Marauder, Bruce), or to start over.</p>
     <p>Close anything else using the port first (serial monitors, PlatformIO, Arduino IDE, the Meshtastic app). If the board won't connect,
       hold <b>BOOT</b>, press install again and let go when the bar moves.</p>
-    <p>Building it yourself: <code>pio run -e c5 -t upload</code> (envs <code>c5</code>, <code>v8</code>, <code>heltec</code>, <code>cyd</code>, <code>classic</code>).</p>
+    <p>Building it yourself: <code>pio run -e c5 -t upload</code> (envs <code>c5</code>, <code>v8</code>, <code>heltec</code>, <code>cyd</code>, <code>classic</code>, <code>tembed</code>, <code>stamp</code>).</p>
 
     <h2 id="console">The console</h2>
     <ul>
@@ -198,6 +200,10 @@
       <li>First start: tap the three crosses (a fingernail works best), pick your board, check the colors.</li>
       <li>Blank or garbled screen: hold BOOT for 3 seconds to switch display chip.</li>
       <li>SETTINGS &gt; tap the <b>SD</b> line at the bottom: card status and FORMAT.</li>
+      <li>SETTINGS &gt; <b>Screen</b>: brightness, auto-off (30 s to 15 min), screen off, and stealth (screen and LEDs dark).
+        Hold the screen for half a second to wake it. After a restart it stays on for one auto-off period (stealth stays dark).</li>
+      <li>DEVICES &gt; tap a Bluetooth device: <b>ASK</b> reads its name, maker, model and battery; <b>RING</b> rings a tracker.</li>
+      <li>CLUSTER &gt; tap a node: identify, locate, its screen on, off or stealth.</li>
     </ul>
 
     <h3 id="cyd-speaker">CYD speaker (alert beeps)</h3>
@@ -235,7 +241,13 @@
     <p>Always a node. Adds Classic Bluetooth inquiry (headphones, HC-05 / HC-06 skimmer radios). Stuck on "Connecting" while flashing: hold BOOT.
       On Linux with no port: <code>sudo usermod -aG dialout $USER</code>, then log out and in.</p>
     <h3 id="board-v8">Marauder V8</h3>
-    <p>Beta: runs as a C5 master today; its screen and SD card are being added.</p>
+    <p>Beta: a C5 master with the CYD's touch dashboard on its own screen (landscape or portrait), GPS, a battery gauge and an SD card log.
+      SETTINGS &gt; <b>Pair a node</b> pairs nodes from the screen. The top bar shows the battery charge, or USB while it's charging.
+      The console runs at 921600 baud (the web page finds it by itself).</p>
+    <h3 id="board-stamp">M5Stack Stamp-C5</h3>
+    <p>Beta: a 2 cm square C5 node (dual-band Wi-Fi, Bluetooth) with no screen or button. Attach the antenna it comes with. Its blue LED blinks
+      slowly while it waits to be paired, stays on while paired (off in stealth) and blinks on IDENTIFY. Pair it from the master; to move it to another master, connect the web page to
+      it and press <b>PAIR WITH A MASTER</b>.</p>
     <h3 id="board-tembed">LilyGO T-Embed CC1101</h3>
     <p>A sub-GHz node with its own screen. It watches 314.35 (Toyota / Lexus smart keys), 315 (Ford and others), 345, 390, 433.92 and 915 MHz for
       bursts (key fobs, garage remotes, sensors) and for <b>jamming</b> (a band held loud for seconds, the trick used to keep cars and wireless alarms
@@ -301,6 +313,9 @@ devices                table of devices heard in the last minute
 cats all | cats none   categories on / off
 pair                   open pairing (master) or ask to be paired (node)
 node &lt;ID&gt; identify     flash a node's screen or LED
+node &lt;ID&gt; screen on | off | stealth | auto
+ring &lt;device id&gt;       make a tracker play its sound
+ask &lt;device id&gt;        read a Bluetooth device's name, maker, model, battery
 log | log dump | log clear
 sd | sd format yes     (CYD)
 cyd beep               (CYD) speaker test</pre>

@@ -149,6 +149,7 @@ size_t encodeConfig(const Config& m, uint8_t* out, size_t cap) {
   w.u8(ll); w.bytes((const uint8_t*)m.label, ll);
   w.u8(m.lora_mode); w.u8(m.lora_slot);
   w.u16((uint16_t)(m.category_mask >> 16));
+  w.u8(m.screen_auto); w.u8(m.alert_wake);
   return w.ok() ? w.size() : 0;
 }
 bool decodeConfig(const uint8_t* p, size_t n, Config& m) {
@@ -169,6 +170,11 @@ bool decodeConfig(const uint8_t* p, size_t n, Config& m) {
   // Categories 16+ (2.1.6). A master from before them can't switch them off: on.
   const uint32_t hi = r.remaining() >= 2 ? r.u16() : 0xFFFFu;
   m.category_mask = (m.category_mask & 0xFFFFu) | (hi << 16);
+  // Screen auto-off and alert wake (2.2.1): absent = never off, critical alerts wake
+  m.screen_auto = r.remaining() ? r.u8() : (uint8_t)SA_NEVER;
+  m.alert_wake = r.remaining() ? r.u8() : (uint8_t)AW_CRITICAL;
+  if (m.screen_auto >= SA_COUNT) m.screen_auto = SA_NEVER;
+  if (m.alert_wake > AW_NONE) m.alert_wake = AW_CRITICAL;
   return r.ok();
 }
 
@@ -340,7 +346,7 @@ bool decodeDash(const uint8_t* p, size_t n, Dash& m) {
 size_t encodeDashCommand(const DashCommand& m, uint8_t* out, size_t cap) {
   Writer w(out, cap);
   w.u8(m.cmd); w.u8(m.arg);
-  if (m.cmd == DC_VIEW) { w.u16(m.offset); w.u32(m.id); }
+  if (m.cmd == DC_VIEW || m.cmd == DC_IDENTIFY || m.cmd == DC_NODE_SCREEN || m.cmd == DC_NODE_AUTO || m.cmd == DC_RING || m.cmd == DC_ASK) { w.u16(m.offset); w.u32(m.id); }
   return w.ok() ? w.size() : 0;
 }
 bool decodeDashCommand(const uint8_t* p, size_t n, DashCommand& m) {
@@ -419,6 +425,13 @@ size_t encodeDashDetail(const DashDetail& m, uint8_t* out, size_t cap) {
     w.u16(m.company); w.i8(m.rssi); w.i8(m.rssi_max); w.u32(m.age_s); w.u32(m.first_s); w.u32(m.hits);
     putText(w, m.sig, kDashText);
     putText(w, m.name, kMaxName);
+    w.u8(m.ask);
+    if (m.ask == AS_ANSWERED) {
+      putText(w, m.ask_maker, kDashAskText);
+      putText(w, m.ask_model, kDashAskText);
+      putText(w, m.ask_fw, kDashAskFw);
+      w.u8(m.ask_batt); w.u8(m.ask_svcs);
+    }
   }
   return w.ok() ? w.size() : 0;
 }
@@ -433,6 +446,14 @@ bool decodeDashDetail(const uint8_t* p, size_t n, DashDetail& m) {
     m.category = r.u8(); m.radio = r.u8(); m.conf = r.u8(); m.flags = r.u8(); m.channel = r.u8(); m.rotations = r.u8(); m.places = r.u8();
     m.company = r.u16(); m.rssi = r.i8(); m.rssi_max = r.i8(); m.age_s = r.u32(); m.first_s = r.u32(); m.hits = r.u32();
     if (!r.ok() || !getText(r, m.sig, kDashText) || !getText(r, m.name, kMaxName)) return false;
+    if (r.remaining()) {   // the ASK result (a 2.2.1 master)
+      m.ask = r.u8();
+      if (m.ask == AS_ANSWERED) {
+        if (!getText(r, m.ask_maker, kDashAskText) || !getText(r, m.ask_model, kDashAskText) ||
+            !getText(r, m.ask_fw, kDashAskFw)) return false;
+        m.ask_batt = r.u8(); m.ask_svcs = r.u8();
+      }
+    }
   }
   return r.ok();
 }
@@ -473,6 +494,7 @@ size_t encodeDashNodes(const DashNodes& m, uint8_t* out, size_t cap) {
     w.u16(d.heap_kb); w.u16(d.losses); w.u32(d.up_s);
     putText(w, d.label, kDashLabel);
   }
+  for (uint8_t i = 0; i < n; ++i) w.u8(m.nodes[i].scr);   // 2.2.1: screen settings, after the rows
   return w.ok() ? w.size() : 0;
 }
 bool decodeDashNodes(const uint8_t* p, size_t n, DashNodes& m) {
@@ -488,6 +510,8 @@ bool decodeDashNodes(const uint8_t* p, size_t n, DashNodes& m) {
     d.heap_kb = r.u16(); d.losses = r.u16(); d.up_s = r.u32();
     if (!r.ok() || !getText(r, d.label, kDashLabel)) return false;
   }
+  if (r.remaining() >= m.n)
+    for (uint8_t i = 0; i < m.n; ++i) m.nodes[i].scr = r.u8();
   return r.ok();
 }
 

@@ -36,6 +36,8 @@
                 letter-spacing: .5px; color: var(--logo-b); white-space: nowrap; }
   .brand.logo .logo-sky { color: var(--logo-a); }
   a.brand.logo { text-decoration: none; cursor: pointer; }
+  .uiver { font-size: 11px; color: var(--muted); letter-spacing: 1px; align-self: center; }
+  .uiver.off { color: var(--warn); font-weight: 700; }
   .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--line);
           border-radius: 3px; font-size: 13px; white-space: nowrap; }
@@ -62,7 +64,10 @@
   .pad { padding: 12px 14px; }
 
   #radar { width: 100%; max-width: 360px; height: auto; display: block; margin: 0 auto; }
-  .sweep { transform-origin: 70px 70px; animation: spin 4s linear infinite; }
+  .sweep { transform-origin: 70px 70px; animation: spin 4s linear infinite; animation-play-state: paused; }
+  body.sweeping .sweep { animation-play-state: running; }   /* only while connected to a master */
+  .sweep path { visibility: hidden; }   /* the trail only while it turns */
+  body.sweeping:not(.stale) .sweep path { visibility: visible; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
 
@@ -85,6 +90,7 @@
   .cat .n { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .cat .c { font-size: 14px; white-space: nowrap; flex-shrink: 0; }
   .cat.off { opacity: .45; }
+  .cat.sel { outline: 2px solid var(--accent, currentColor); outline-offset: 1px; }
   .cat.warn { border-color: var(--warn); color: var(--warn); }
   .btn.warn { border-color: var(--warn); color: var(--warn); }
   .cat.crit { border-color: var(--crit); color: var(--crit); }
@@ -283,6 +289,7 @@
 <header>
   <div class="row">
     <a class="brand logo" id="homeLink" href="#" title="Live view"><span class="logo-sky">SKY</span> SENTINEL</a>
+    <span class="uiver mono" id="uiVer" title="This console's version">2.2.1</span>
     <span class="pill mono" id="linkPill" title="How this page reaches the board: USB cable or the board's own Wi-Fi. A dim dot means not connected."><span class="dot" id="linkDot"></span><span id="linkText">not connected</span></span>
     <span class="pill mono" id="rolePill" hidden title="This board's job: STANDALONE (does everything itself), MASTER (runs a cluster of nodes) or NODE (a sensor for a master). Change it in SETTINGS."></span>
     <span class="pill mono" id="planPill" hidden></span>
@@ -338,7 +345,8 @@
 
   <section class="right">
     <div class="panel only-node">
-      <h2>NODE <span class="mono" id="nodeMac"></span></h2>
+      <h2><span>NODE <span class="mono" id="nodeMac"></span></span>
+        <button class="btn small" id="nodePairBtn" title="Forget this node's master and pair it with a new one">PAIR WITH A MASTER</button></h2>
       <div class="pad">
         <div class="pairnode" id="nodePair" hidden></div>
         <div style="font-size:20px" id="nodeLink"></div>
@@ -358,9 +366,10 @@
     <div class="cats not-node" id="cats"></div>
     <div class="panel not-node">
       <h2>
-        <span>LIVE DEVICES · <span id="devCount">0</span> heard in the last <span id="winText">minute</span> · address rotations stitched by fingerprint</span>
+        <span>LIVE DEVICES · <span id="devCount">0</span> heard <span id="winText">in the last minute</span> · address rotations stitched by fingerprint</span>
         <span class="row">
-          <span class="seg small" id="winSeg" title="How far back the list goes"><button data-w="60">1 MIN</button><button data-w="300">5 MIN</button><button data-w="900">15 MIN</button><button data-w="3600">1 HR</button></span>
+          <span class="seg small" id="winSeg" title="How far back the list goes"><button data-w="60">1 MIN</button><button data-w="300">5 MIN</button><button data-w="900">15 MIN</button><button data-w="3600">1 HR</button><button data-w="0" title="Everything since the master started">SESSION</button></span>
+          <button class="btn small" id="catChip" hidden title="Show every category again"></button>
           <select id="radioFilter" class="small" aria-label="Show one radio" title="Show one kind of radio">
             <option value="">ALL RADIOS</option><option value="w">Wi-Fi</option><option value="b">Bluetooth LE</option>
             <option value="c">Classic BT</option><option value="l">LoRa</option><option value="s">Sub-GHz</option><option value="t">Tire sensors</option>
@@ -530,6 +539,8 @@
           <span class="seg"><button id="localOn">ON</button><button id="localOff">OFF</button></span></div>
         <div class="row" style="justify-content:space-between; margin-top:8px"><span>Node screens <span class="hint">(boards with a display, e.g. Heltec; off = dark backlight)</span></span>
           <span class="seg"><button id="screensOn">ON</button><button id="screensOff">OFF</button></span></div>
+        <div class="row" style="justify-content:space-between; margin-top:8px"><span>Alerts wake screens <span class="hint">(a sleeping screen anywhere in the cluster; never one in stealth)</span></span>
+          <span class="seg"><button id="wakeAll">ALL</button><button id="wakeCrit">CRITICAL</button><button id="wakeNone">NONE</button></span></div>
         <div class="row" style="justify-content:space-between; margin-top:8px"><span>Long Range link to nodes
           <span class="hint">(Espressif LR mode: slower, reaches several times further, through walls)</span></span>
           <span class="seg"><button id="lrOn">ON</button><button id="lrOff">OFF</button></span></div>
@@ -698,8 +709,8 @@
             everything else, bigger = more confident.</li>
           <li><b>NOW / SESSION / ALERTS:</b> devices heard in the last minute, all devices since the board started, and
             alerts raised.</li>
-          <li><b>Category tiles:</b> now / session per category. Click a tile to turn that category on or off; CATEGORIES
-            changes several at once and shows the scan plan.</li>
+          <li><b>Category tiles:</b> now / session per category. Click a tile to list only that category, again to
+            show all. Turn categories on or off in CATEGORIES.</li>
           <li><b>Device list:</b> hover a column header for what it means. Red and amber rows are surveillance gear.
             Click any row for its details.</li>
           <li><b>+N NETWORKS:</b> one router broadcasting several networks (main, guest, IoT, 2.4 and 5 GHz). Click it
@@ -867,8 +878,12 @@
       <p class="hint" style="margin:6px 0 0" id="neLinkNote">FOLLOW MASTER uses SETTINGS &gt; Long Range. NORMAL is fastest, for nodes near the master.
         LR reaches several times further: 500 for most, 250 for the most reach. A node that loses the master still calls in both ways.</p>
       <div id="neScreenRow">
-        <b class="sub">SCREEN</b>
-        <div class="seg"><button id="neScrFollow">FOLLOW MASTER</button><button id="neScrOn">ON</button><button id="neScrOff">OFF</button></div>
+        <b class="sub" id="neScrTitle">SCREEN</b>
+        <div class="seg"><button id="neScrFollow">FOLLOW MASTER</button><button id="neScrOn">ON</button><button id="neScrOff">OFF</button><button id="neScrStealth">STEALTH</button></div>
+        <p class="hint" style="margin:6px 0 0" id="neScrNote" hidden>ON: the LED stays lit while the node runs. STEALTH: dark (IDENTIFY still flashes it).</p>
+        <p class="hint" style="margin:6px 0 0" id="neScrNoteScr">OFF: asleep until woken (a finger held on a touch screen, a button). STEALTH: also LED and beeps off, and alerts don't wake it.</p>
+        <div id="neAutoRow" style="margin-top:8px"><b class="sub">AUTO-OFF</b>
+          <div class="seg"><button data-auto="never">NEVER</button><button data-auto="30s">30 S</button><button data-auto="1m">1 MIN</button><button data-auto="5m">5 MIN</button><button data-auto="15m">15 MIN</button></div></div>
       </div>
       <div id="neLoraRow">
         <b class="sub">LORA</b>
@@ -971,8 +986,13 @@
         </div>
         <div id="askOut" style="margin-top:8px"></div>
       </div>
+      <!-- RING: outside the scrolling part, so it's always in view (it was below ASK, out of sight) -->
+      <div id="ringOut" style="margin-top:10px"></div>
       <div class="row" style="justify-content:space-between; margin-top:14px">
+        <span class="row" style="gap:8px">
         <button class="btn" id="mineBtn" title="Your own devices follow you everywhere; mark them so they don't raise following alerts">THIS IS MINE</button>
+        <button class="btn warn" id="ringBtn" title="Make a tracker play its sound (AirTag, Find My, Apple / Google standard), to find one hidden on you. The board that hears it best connects. It only rings when it's away from its owner.">RING</button>
+        </span>
         <button class="btn" id="devClose">CLOSE</button></div>
     </div>
   </div>
@@ -1006,6 +1026,8 @@
 </dialog>
 
 <script>
+// This page's release: kept equal to SS_RELEASE (lib/sscore/ss_version.h) by tools/test_ssproto.py.
+const UI_RELEASE = "2.2.1";
 "use strict";
 // Only ESP32 boards in the browser's port list: Espressif's own USB (C5, S3: "USB JTAG/
 // serial debug unit"), WCH CH340 / CH9102 (CYD), Silicon Labs CP210x (DevKit), FTDI.
@@ -1060,7 +1082,7 @@ function maker(d, long) {
 }
 // ---------------------------------------------------------------------------
 // Cluster: the master and every node it has paired with.
-const HW_NAMES = { 1: "ESP32-C5 board", 2: "Marauder V8", 3: "CYD touch dashboard", 4: "Single-board computer", 5: "Heltec Wireless Tracker", 6: "ESP32 DevKit (Classic)", 7: "LilyGO T-Embed CC1101" };
+const HW_NAMES = { 1: "ESP32-C5 board", 2: "Marauder V8", 3: "CYD touch dashboard", 4: "Single-board computer", 5: "Heltec Wireless Tracker", 6: "ESP32 DevKit (Classic)", 7: "LilyGO T-Embed CC1101", 8: "M5Stack Stamp-C5" };
 const CAPS = { wifi24: 0x01, wifi5: 0x02, ble: 0x04, classic: 0x08, gps: 0x10, display: 0x20, lora: 0x40, dash: 0x80 };
 const fmtUp = (sec) => { sec = sec || 0; const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60; return h ? `${h} h ${m} min` : m ? `${m} min` : `${sec} s`; };
 function nodeJob(n, cats) {
@@ -1085,7 +1107,13 @@ function openNodeEdit(id) {
   $("neLabel").value = n.label || "";
   $("neBle").disabled = !(n.caps & CAPS.ble);
   $("neBoth").disabled = !(n.caps & CAPS.ble);
-  $("neScreenRow").hidden = !(n.hw === 5 || n.hw === 7);
+  const ledOnly = n.hw === 1 || n.hw === 6 || n.hw === 8;   // C5 DevKit, Classic DevKit, Stamp-C5
+  $("neScreenRow").hidden = !(n.hw === 3 || n.hw === 5 || n.hw === 7 || ledOnly);   // CYD, Heltec, T-Embed, LED boards
+  $("neScrTitle").textContent = ledOnly ? "LED" : "SCREEN";
+  $("neScrNote").hidden = !ledOnly;
+  $("neScrNoteScr").hidden = ledOnly;
+  $("neScrOff").hidden = ledOnly;       // an LED is on or dark: STEALTH is its off
+  $("neAutoRow").hidden = ledOnly;
   $("neSdRow").hidden = !n.sd || n.sd === "none";
   $("neLoraRow").hidden = !(n.caps & CAPS.lora);
   if (n.caps & CAPS.lora) { $("neLoraMode").value = n.lmode || "auto"; $("neLoraSlot").value = n.lslot || ""; loraSlotVis("ne"); }
@@ -1100,7 +1128,8 @@ function renderNodeEdit() {
   for (const [b, v] of [["neAuto", "auto"], ["neBle", "ble"], ["neWifi", "wifi"], ["neBoth", "both"], ["neAll", "all"]]) $(b).setAttribute("aria-pressed", (n.force || "auto") === v);
   for (const [b, v] of [["neLinkAuto", "auto"], ["neLinkNormal", "normal"], ["neLink250", "lr250"], ["neLink500", "lr500"]]) $(b).setAttribute("aria-pressed", (n.lmd || "auto") === v);
   $("neLink250").disabled = $("neLink500").disabled = n.lr !== undefined && !(n.lr & 1);
-  for (const [b, v] of [["neScrFollow", -1], ["neScrOn", 1], ["neScrOff", 0]]) $(b).setAttribute("aria-pressed", (n.screen ?? -1) === v);
+  for (const [b, v] of [["neScrFollow", -1], ["neScrOn", 1], ["neScrOff", 0], ["neScrStealth", 2]]) $(b).setAttribute("aria-pressed", (n.screen ?? -1) === v);
+  for (const b of document.querySelectorAll("#neAutoRow [data-auto]")) b.setAttribute("aria-pressed", (n.autooff || "never") === b.dataset.auto);
   $("neSdRow").hidden = !n.sd || n.sd === "none";
   $("neSdText").innerHTML = sdText(n.sd) || "";
   $("neSdFormat").disabled = n.sd === "formatting" || !n.online;
@@ -1136,7 +1165,7 @@ function bindNodeEdit() {
     const b = e.target.closest("[data-edit]");
     if (b) { const id = b.dataset.edit; $("nodeInfo").close(); openNodeEdit(id); return; }
     const a = e.target.closest("[data-act]");
-    if (a) { detailAction(a.dataset.act, a.dataset.id); return; }
+    if (a) { detailAction(a.dataset.act, a.dataset.id, a.dataset.v); return; }
     if (e.target.closest("[data-close-detail]")) $("nodeInfo").close();
   });
   // However it closes (CLOSE, Esc, EDIT): nothing is open any more
@@ -1160,6 +1189,8 @@ function bindNodeEdit() {
   $("neScrFollow").onclick = () => nodeCmd("screen auto");
   $("neScrOn").onclick = () => nodeCmd("screen on");
   $("neScrOff").onclick = () => nodeCmd("screen off");
+  $("neScrStealth").onclick = () => nodeCmd("screen stealth");
+  for (const b of document.querySelectorAll("#neAutoRow [data-auto]")) b.onclick = () => nodeCmd(`autooff ${b.dataset.auto}`);
   $("neLoraMode").onchange = () => loraSlotVis("ne");
   $("neLoraSet").onclick = () => nodeCmd(loraCmd("ne"));
   $("neSdFormat").onclick = () => {
@@ -1233,11 +1264,7 @@ function bindPairing() {
     if (b.dataset.pair === "accept") { b.disabled = true; b.textContent = "SENDING KEY\u2026"; }
     if (b.dataset.pair === "blink") addEvent(0, `${b.dataset.id} will flash its LED / screen for 5 seconds`);
   });
-  $("pairAgainBtn").onclick = () => {
-    const btn = $("pairAgainBtn");
-    if (btn.textContent !== "PRESS AGAIN: FORGET MY MASTER") { btn.textContent = "PRESS AGAIN: FORGET MY MASTER"; return; }
-    devSend("pair", true);
-  };
+  $("pairAgainBtn").onclick = () => askPairAgain(true);
   $("pairHelp").innerHTML = PAIR_STEPS.replaceAll("START PAIRING", "PAIR A NODE, then START PAIRING");
 }
 
@@ -1274,9 +1301,18 @@ function renderPair(s) {
   }).join("");
 }
 
+// Node: forget its master and wait to be paired (asks first; the board restarts)
+async function askPairAgain(closeDialog = false) {
+  if (!state.link) return;
+  const ok = await histAsk("Forget this node's master and pair it with a new one?",
+    "It restarts and stops reporting until a master accepts it (PAIR A NODE on the master).",
+    { title: "PAIR WITH A MASTER?", yes: "FORGET MASTER", no: "CANCEL", danger: true });
+  if (ok) devSend("pair", closeDialog);
+}
 // A node connected to this page: is it paired?
 function renderNodePair(s) {
   const box = $("nodePair");
+  $("nodePairBtn").hidden = !!s.unpaired;   // already waiting to be paired
   if (!s.unpaired) { box.hidden = true; return; }
   box.hidden = false;
   const p = s.pair || {};
@@ -1548,7 +1584,8 @@ function nodeChips(n, cats) {
   if (gps) out.push(gps);
   const sd = sdText(n.sd);
   if (sd) out.push(sd);
-  if (n.screen === 0) out.push(`<span class="chip">screen off</span>`);
+  if (n.screen === 2) out.push(`<span class="chip">stealth</span>`);
+  else if (n.screen === 0) out.push(`<span class="chip">${n.hw === 1 || n.hw === 6 || n.hw === 8 ? "stealth (LED off)" : "screen off"}</span>`);
   if (n.batt !== undefined && n.batt !== 255) out.push(`<span class="chip${n.batt !== 254 && n.batt <= 15 ? " warn" : ""}" title="${n.batt === 254 ? "Running on USB power" : "Battery level"}">${n.batt === 254 ? "USB power" : "battery " + n.batt + "%"}</span>`);
   return out.join("");
 }
@@ -1572,7 +1609,7 @@ function nodeCardHtml(n, cats) {
 function masterCardHtml(s) {
   const own = s.local === false ? "own radio off" : `Bluetooth ${s.ble_duty}% \u00b7 Wi-Fi ch ${s.lch || 6}`;
   return `<button type="button" class="nodecard me${detailId === "me" ? " sel" : ""}" data-node="me" aria-pressed="${detailId === "me"}">
-    <div class="nc-top"><span class="nc-dot"></span><span class="nc-name">${esc(s.id || "master")}</span><span class="chip ok">MASTER</span></div>
+    <div class="nc-top"><span class="nc-dot"></span><span class="nc-name">${esc(s.label || s.id || "master")}</span><span class="chip ok">MASTER</span></div>
     <div class="nc-sub mono">${esc(s.id || "")} \u00b7 ${HW_NAMES[s.hw] || "board"}</div>
     <div class="meters">
       ${meterHtml("LINK", `<div class="bars" aria-hidden="true">${[1, 2, 3, 4].map((i) => `<span style="height:${4 * i}px;background:var(--accent)"></span>`).join("")}</div>`, "this page")}
@@ -1590,7 +1627,16 @@ function ndSection(title, rows) {
 function detailHtml(s) {
   const head = (dotCls, name, sub) => `<div class="nc-top"><span class="nc-dot${dotCls}"></span><span class="nc-sub mono" style="font-size:13px">${sub}</span></div>`;
   if (detailId === "me") {
-    return head("", s.id || "master", `${esc(s.mac || "")} \u00b7 ${HW_NAMES[s.hw] || "board"} \u00b7 runs this page`) +
+    return head("", s.label || s.id || "master", `${esc(s.mac || "")} \u00b7 ${HW_NAMES[s.hw] || "board"} \u00b7 runs this page`) +
+      `<div class="nd-sec"><b>NAME</b><div class="row" style="gap:8px;margin-top:6px">
+        <input id="meLabel" maxlength="20" placeholder="${esc(s.id || "master")}" value="${esc(s.label || "")}" style="flex:1" aria-label="Master name">
+        <button type="button" class="btn" data-act="melabel">SAVE</button></div></div>` +
+      (s.myscr ? `<div class="nd-sec"><b>ITS SCREEN</b>
+        <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><span class="seg">${["on", "off", "stealth"].map((v) =>
+          `<button type="button" data-act="myscr" data-v="${v}" aria-pressed="${s.myscr === v}">${v.toUpperCase()}</button>`).join("")}</span></div>
+        <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap"><span class="hint">auto-off</span><span class="seg">${[["never", "NEVER"], ["30s", "30 S"], ["1m", "1 MIN"], ["5m", "5 MIN"], ["15m", "15 MIN"]].map(([v, t]) =>
+          `<button type="button" data-act="myauto" data-v="${v}" aria-pressed="${(s.myauto || "never") === v}">${t}</button>`).join("")}</span></div>
+        <p class="hint" style="margin:6px 0 0">OFF wakes with a finger held on the screen. STEALTH: alerts don't wake it either.</p></div>` : "") +
       ndSection("HEALTH", [
         ["firmware", fwText(s.rel, s.bld)],
         ["up", fmtUp(Math.floor((s.ms || 0) / 1000))],
@@ -1647,7 +1693,8 @@ function detailHtml(s) {
       n.lmode && ["LoRa", `${esc(n.lmode)}${n.lslot ? " \u00b7 slot " + n.lslot : ""}`],
       n.gps && n.gps !== "none" && ["GPS", `${esc(n.gps)}${n.sats ? " \u00b7 " + n.sats + " satellites" : ""}`],
       n.sd && n.sd !== "none" && ["SD card", esc(n.sd)],
-      ["screen", n.screen === 0 ? "off" : n.screen === 1 ? "on" : "follows the master"],
+      [n.hw === 1 || n.hw === 6 || n.hw === 8 ? "LED" : "screen", n.screen === 2 ? "stealth" : n.screen === 0 ? (n.hw === 1 || n.hw === 6 || n.hw === 8 ? "off (stealth)" : "off") : n.screen === 1 ? "on" : "follows the master"],
+      !(n.hw === 1 || n.hw === 6 || n.hw === 8) && n.autooff && n.autooff !== "never" && ["auto-off", n.autooff],
     ]) +
     `<div class="row" style="padding-top:4px;border-top:1px solid var(--line)">
       <button type="button" class="btn primary" data-edit="${esc(n.id)}">EDIT</button>
@@ -1656,7 +1703,20 @@ function detailHtml(s) {
       <button type="button" class="btn" style="color:var(--crit)" data-act="forget" data-id="${esc(n.id)}">FORGET</button>
       <span style="flex:1"></span><button type="button" class="btn" data-close-detail>CLOSE</button></div>`;
 }
-function detailAction(act, id) {
+function detailAction(act, id, v) {
+  if ((act === "myscr" || act === "myauto") && state.link) {   // the master's own screen (V8)
+    state.link.send(act === "myscr" ? `myscreen ${v}` : `myautooff ${v}`);
+    addEvent(0, act === "myscr" ? `Master screen: ${v}` : `Master screen auto-off: ${v}`);
+    setTimeout(() => state.link && state.link.send("status"), 300);
+    return;
+  }
+  if (act === "melabel") {   // the master's own name
+    if (!state.link) return;
+    const v = $("meLabel").value.trim().replace(/\s+/g, " ");
+    state.link.send(`label ${v || "-"}`);
+    addEvent(0, v ? `Master named ${v}` : "Master name cleared");
+    return;
+  }
   const n = (state.status?.nodes || []).find((x) => x.id === id);
   if (!n || !state.link) return;
   const who = n.label ? `${n.label} (${n.id})` : n.id;
@@ -1687,7 +1747,7 @@ function renderCluster(s) {
 }
 // The details window (like EDIT's): opened by a card, kept live while open.
 function nodeInfoTitle(s) {
-  if (detailId === "me") return `${s.id || "master"} \u00b7 ${HW_NAMES[s.hw] || "board"} \u00b7 MASTER`;
+  if (detailId === "me") return `${s.label ? s.label + " \u00b7 " : ""}${s.id || "master"} \u00b7 ${HW_NAMES[s.hw] || "board"} \u00b7 MASTER`;
   const n = (s.nodes || []).find((x) => x.id === detailId);
   return n ? `${n.label ? n.label + " \u00b7 " : ""}${n.id} \u00b7 ${HW_NAMES[n.hw] || "node"}` : "";
 }
@@ -1698,7 +1758,14 @@ function renderNodeInfo(s) {
   $("niTitle").textContent = nodeInfoTitle(s);
   // Redraw only when it changed, so a button being pressed isn't replaced mid-click.
   const body = $("niBody");
-  if (body.dataset.html !== d) { body.innerHTML = d; body.dataset.html = d; }
+  if (body.dataset.html !== d) {
+    // Keep what's being typed in the name box (and the cursor) through the redraw
+    const inp = $("meLabel"), typing = inp && document.activeElement === inp, val = inp?.value, pos = inp?.selectionStart;
+    body.innerHTML = d;
+    body.dataset.html = d;
+    const again = $("meLabel");
+    if (again && val !== undefined && typing) { again.value = val; again.focus(); again.setSelectionRange(pos, pos); }
+  }
   if (!dlg.open) dlg.showModal();
 }
 
@@ -1873,6 +1940,7 @@ function planFor(mask) {
 // ---------------------------------------------------------------------------
 // State
 const state = {
+  catFilter: "",   // LIVE DEVICES: one category key, "" = all
   status: null, devices: [], events: [], alerts: 0, sort: { k: "sev", dir: 1 },
   link: null, mode: "", lastSpam: null,
 };
@@ -1898,11 +1966,24 @@ class SerialLink {
   async connect() {
     if (!("serial" in navigator)) throw new Error("This browser has no Web Serial. Use Chrome or Edge (desktop), opened from a local file or localhost.");
     if (!this.port) this.port = await navigator.serial.requestPort({ filters: ESP_PORTS });
+    // Boards behind a USB-serial chip (the V8's CP2102N) may talk at 921600: 115200 is only
+    // ~11 KB/s, too slow for a master's device list. Try the fast rate first and keep it if
+    // the board answers "status"; otherwise reopen at 115200 (the Classic DevKit, the CYD).
+    // Native USB ports (C5, S3) ignore the rate.
+    const info = this.port.getInfo ? this.port.getInfo() : {};
+    const bridge = info.usbVendorId && info.usbVendorId !== 0x303a;
+    if (bridge && await this.openAt(921600) && await this.answers()) { this.readLoop(); return; }
+    if (bridge) { try { await this.port.close(); } catch (_) {} }
+    await this.openAt(115200, true);
+    this.readLoop();
+  }
+  async openAt(baud, must = false) {
     // Right after a reboot the port can take a moment to accept an open.
     for (let tries = 0; ; tries++) {
-      try { await this.port.open({ baudRate: 115200 }); break; }
-      catch (e) { if (tries >= 10) throw e; await new Promise((r) => setTimeout(r, 300)); }
+      try { await this.port.open({ baudRate: baud }); break; }
+      catch (e) { if (!must && tries >= 2) return false; if (tries >= 10) throw e; await new Promise((r) => setTimeout(r, 300)); }
     }
+    this.baud = baud;
     // Keep DTR/RTS low: on the C5's native USB port, toggling them resets the chip.
     // Opening raises both DTR and RTS. On the ESP32's built-in USB (C5, S3) "RTS on, DTR off" resets the
     // chip (that's how flashing tools restart it), so drop RTS first, then DTR: never pass through that.
@@ -1910,7 +1991,28 @@ class SerialLink {
     try { await this.port.setSignals({ requestToSend: false }); } catch (_) {}
     try { await this.port.setSignals({ dataTerminalReady: false }); } catch (_) {}
     this.writer = this.port.writable.getWriter();
-    this.readLoop();
+    return true;
+  }
+  // Ask for a status line and wait up to 1.5 s for it: proof the rate is right.
+  async answers() {
+    const reader = this.port.readable.getReader();
+    const decoder = new TextDecoder();
+    let text = "", ok = false;
+    const until = Date.now() + 1500;
+    try {
+      await this.send("status");
+      while (!ok && Date.now() < until) {
+        const r = await Promise.race([reader.read(), new Promise((res) => setTimeout(() => res({ timeout: true }), until - Date.now()))]);
+        if (r.timeout || r.done) break;
+        text += decoder.decode(r.value, { stream: true });
+        ok = text.includes('{"t":"');
+        if (text.length > 100000) text = text.slice(-1000);
+      }
+    } catch (_) {}
+    try { await reader.cancel(); } catch (_) {}
+    try { reader.releaseLock(); } catch (_) {}
+    if (!ok) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
+    return ok;
   }
   async readLoop() {
     const decoder = new TextDecoder();
@@ -2233,8 +2335,12 @@ function histPlan() {
 const histKB = (b) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
 const histDur = (s) => s < 10 ? "a few seconds" : s < 90 ? `~${Math.round(s)} s` : `~${Math.round(s / 60)} min`;
 // A plain yes / no for a download, in our own dialog (the browser's says OK / Cancel and "This page says").
-function histAsk(what, note) {
+function histAsk(what, note, o = {}) {
   return new Promise((resolve) => {
+    $("histAskTitle").textContent = o.title || "DOWNLOAD?";
+    $("histAskYes").textContent = o.yes || "DOWNLOAD";
+    $("histAskNo").textContent = o.no || "NOT NOW";
+    $("histAskYes").className = o.danger ? "btn warn" : "btn primary";
     $("histAskWhat").textContent = what;
     $("histAskNote").textContent = note;
     const done = (v) => { $("histAsk").close(); resolve(v); };
@@ -2830,6 +2936,8 @@ function handleLine(line) {
       }
       if (state.rebooting) { state.rebooting = false; setLinkUi(true, state.link?.label || "USB"); }
       if (msg.role !== "node" && Date.now() - (state.lastDevs || 0) > 3000 && Date.now() - (state.lastUiOn || 0) > 3000) sendUiOn();
+      // Renew the master's device list (it stops a minute after the page goes quiet).
+      else if (msg.role !== "node" && Date.now() - (state.lastUiOn || 0) > 20000) { state.lastUiOn = Date.now(); state.link?.send("ui on"); }
       renderStatus();
       maybeShowSetup();
       break;
@@ -2859,7 +2967,8 @@ function handleLine(line) {
     case "adv": onAdv(msg); break;
     case "query": onQuery(msg); break;
     case "info": if (msg.id === det.id) { det.info = msg; renderDetails(); } break;
-    case "event": onEvent(msg); break;
+    case "event": if (msg.event === "ring") onRing({ m: msg.src, result: msg.result }); else onEvent(msg); break;
+    case "ring": onRing(msg); break;
     case "linkch":
       addEvent(1, `Cluster link moved from channel ${msg.from} to ${msg.to} (${msg.why === "manual" ? "you chose it" : "automatic: clearer channel"})`);
       break;
@@ -2988,8 +3097,15 @@ const ROLES = {
 
 function renderStatus() {
   const s = state.status;
+  if (s.rel) {   // the console and the board it talks to should be the same release
+    const off = s.rel !== UI_RELEASE;
+    $("uiVer").textContent = off ? `${UI_RELEASE} · board ${s.rel}` : UI_RELEASE;
+    $("uiVer").classList.toggle("off", off);
+    $("uiVer").title = off ? `This console is ${UI_RELEASE}, the board is ${s.rel}. Update the older one so they match.` : "This console's version (matches the board)";
+  }
   if (s.role === "node") renderNodePair(s);
   if (s.role === "master") renderPair(s);
+  document.body.classList.toggle("sweeping", s.role === "master" && !document.body.classList.contains("stale"));
   const role = s.role || (s.nodes ? "master" : "standalone");
   const isNode = role === "node";
   document.body.classList.toggle("is-node", isNode);
@@ -3041,9 +3157,10 @@ function renderStatus() {
     if (!c) return;
     const on = (enabled & (1 << i)) !== 0;
     const n = s.now?.[c.k] ?? 0, t = s.total?.[c.k] ?? 0;
-    if (!on && !t) { html.push(`<button class="cat off" data-cat="${i}" title="Off. Click to turn on"><span class="n">${c.label}</span><span class="c mono">OFF</span></button>`); return; }
+    if (!on && !t) { html.push(`<button class="cat off" data-cat="${i}" title="Off. Click to open CATEGORIES"><span class="n">${c.label}</span><span class="c mono">OFF</span></button>`); return; }
     const cls = c.surv && n > 0 ? (c.k === "tracker" || c.k === "flock" || c.k === "bodycam" ? "crit" : "warn") : "";
-    html.push(`<button class="cat ${cls} ${on ? "" : "off"}" data-cat="${i}" title="${on ? "On. Click to turn off" : "Off. Click to turn on"}"><span class="n">${c.label}</span><span class="c mono">${n} / ${t}</span></button>`);
+    const sel = state.catFilter === c.k ? "sel" : "";
+    html.push(`<button class="cat ${cls} ${on ? "" : "off"} ${sel}" data-cat="${i}" title="Now / this session. Click to list only ${c.label}${on ? "" : " (off: turn on in CATEGORIES)"}"><span class="n">${c.label}</span><span class="c mono">${n} / ${t}</span></button>`);
   });
   $("cats").innerHTML = html.join("");
 
@@ -3195,6 +3312,9 @@ function renderDeviceDialog() {
     $("localOff").setAttribute("aria-pressed", s.local === false);
     $("screensOn").setAttribute("aria-pressed", s.screens !== false);
     $("screensOff").setAttribute("aria-pressed", s.screens === false);
+    $("wakeAll").setAttribute("aria-pressed", s.wake === "all");
+    $("wakeCrit").setAttribute("aria-pressed", (s.wake || "critical") === "critical");
+    $("wakeNone").setAttribute("aria-pressed", s.wake === "none");
     const lr = s.lr || {};
     $("lrOn").setAttribute("aria-pressed", !!lr.on);
     $("lrOff").setAttribute("aria-pressed", !lr.on);
@@ -3220,6 +3340,9 @@ $("localOn").onclick = () => devSend("local on", true);
 $("localOff").onclick = () => devSend("local off", true);
 $("screensOn").onclick = () => devSend("screens on", true);
 $("screensOff").onclick = () => devSend("screens off", true);
+$("wakeAll").onclick = () => devSend("wake alerts all", true);
+$("wakeCrit").onclick = () => devSend("wake alerts critical", true);
+$("wakeNone").onclick = () => devSend("wake alerts none", true);
 $("lrOn").onclick = () => devSend("link lr on", true);
 $("lrOff").onclick = () => devSend("link lr off", true);
 $("lr250").onclick = () => devSend("link lr rate 250", true);
@@ -3252,16 +3375,20 @@ function distText(d) {
   return hi < 3 ? " \u00b7 within a few feet" : ` \u00b7 roughly ${r(lo)} to ${r(hi)} ft <span class="hint">(walls and bodies make it read farther)</span>`;
 }
 // LIVE DEVICES window: how far back the list goes (this browser; told to the master).
-const WIN_TEXT = { 60: "minute", 300: "5 minutes", 900: "15 minutes", 3600: "hour" };
+const WIN_TEXT = { 60: "in the last minute", 300: "in the last 5 minutes", 900: "in the last 15 minutes", 3600: "in the last hour", 0: "this session" };
+const winCmd = (w) => `list window ${w || "session"}`;
 let listWin = 60;
-try { const w = +localStorage.getItem("ss-win"); if (WIN_TEXT[w]) listWin = w; } catch (_) {}
-function renderWinSeg() { $("winSeg").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", +b.dataset.w === listWin)); }
+try { const v = localStorage.getItem("ss-win"); if (v !== null && WIN_TEXT[+v]) listWin = +v; } catch (_) {}
+function renderWinSeg() {
+  $("winSeg").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", +b.dataset.w === listWin));
+  $("winText").textContent = WIN_TEXT[listWin] ?? `in the last ${Math.round(listWin / 60)} min`;
+}
 $("winSeg").onclick = (e) => {
   const b = e.target.closest("[data-w]");
   if (!b) return;
   listWin = +b.dataset.w;
   try { localStorage.setItem("ss-win", String(listWin)); } catch (_) {}
-  state.link?.send(`list window ${listWin}`);
+  state.link?.send(winCmd(listWin));
   renderWinSeg();
   renderDevices();
 };
@@ -3328,6 +3455,7 @@ $("wifiPass").oninput = () => $("wifiPass").setCustomValidity("");
 $("wifiName").oninput = () => $("wifiName").setCustomValidity("");
 $("setupAgain").onclick = () => { setupSkipped = false; devSend("setup reset", true); };
 $("rebootBtn").onclick = () => devSend("reboot", true);
+$("nodePairBtn").onclick = () => askPairAgain();
 $("factoryBtn").onclick = () => {
   if ($("factoryBtn").textContent !== "PRESS AGAIN TO ERASE") { $("factoryBtn").textContent = "PRESS AGAIN TO ERASE"; return; }
   devSend("factory", true);
@@ -3340,6 +3468,7 @@ function renderDevices() {
   if (q) rows = rows.filter((d) => `${d.m} ${d.s} ${d.n || ""} ${d.c} ${d.mk} ${addrText(d)}`.toLowerCase().includes(q));
   const rf = $("radioFilter").value;
   if (rf) rows = rows.filter((d) => d.k === rf);
+  if (state.catFilter) rows = rows.filter((d) => d.c === state.catFilter);
   const { k, dir } = state.sort;
   rows.sort((a, b) => {
     const av = k === "sev" ? a.sev * 1000 + a.f : a[k], bv = k === "sev" ? b.sev * 1000 + b.f : b[k];
@@ -3347,7 +3476,7 @@ function renderDevices() {
     return dir * ((bv ?? -999) - (av ?? -999));
   });
   $("devCount").textContent = state.devices.length;
-  $("winText").textContent = WIN_TEXT[listWin] || `${Math.round(listWin / 60)} min`;
+  $("winText").textContent = WIN_TEXT[listWin] ?? `in the last ${Math.round(listWin / 60)} min`;
   if (!rows.length) {
     const none = $("radioFilter").value === "s" ? "No sub-GHz bursts yet. They come from a T-Embed CC1101 node with the Sub-GHz category on." : "Nothing matches the filter.";
     $("devRows").innerHTML = `<tr><td colspan="12" class="dim">${state.devices.length ? none : "No devices heard yet."}</td></tr>`;
@@ -3486,6 +3615,9 @@ function openDetails(id) {
   }
   $("askOut").innerHTML = "";
   renderAskBtn();
+  det.ringing = false;
+  $("ringOut").innerHTML = "";
+  renderRingBtn();
   $("devRaw").innerHTML = d.k === "b" ? "Listening for this device\u2026" : "";
   $("devRawCount").textContent = "";
   $("devRawBox").hidden = d.k !== "b";
@@ -3511,6 +3643,51 @@ $("askBtn").onclick = () => {
   clearTimeout(det.askTimer);
   det.askTimer = setTimeout(() => { if (det.asking) onQuery({ m: det.mac, ok: false }); }, 20000);
 };
+function renderRingBtn() {
+  const b = $("ringBtn");
+  const d = state.devices.find((x) => x.i === det.id);
+  b.hidden = !!d && d.k !== "b";   // Bluetooth LE only
+  // A tracker that says it's near its owner refuses a stranger: say so instead of asking
+  const near = !!d && d.sep === 1;
+  b.title = near ? "It says it's near its owner, so it won't ring for anyone else. RING works on trackers away from their owner (the stalking case)."
+                 : "Make a tracker play its sound (AirTag, Find My, Apple / Google standard), to find one hidden on you. The board that hears it best connects. It only rings when it's away from its owner.";
+  b.disabled = det.ringing || !state.link || near;
+  b.textContent = det.ringing ? "RINGING\u2026" : "RING";
+}
+$("ringBtn").onclick = () => {
+  if (det.id === null || !state.link) return;
+  det.ringing = true;
+  renderRingBtn();
+  $("ringOut").innerHTML = `<span class="hint">Connecting\u2026</span>`;
+  state.link.send(`ring ${det.id}`);
+  clearTimeout(det.ringTimer);
+  det.ringTimer = setTimeout(() => { if (det.ringing) onRing({ m: det.mac, result: "no_connect", late: true }); }, 30000);
+};
+// "ring" (which board is asking) and the "ring" event (its answer)
+const RING_TEXT = {
+  ringing: ["ok", "It's ringing. Listen for it (it plays for up to 30 s). Press RING again to repeat."],
+  sent: ["ok", "Asked it to ring; it didn't confirm. Listen for it."],
+  refused: ["warn", "It won't ring: it's near its owner (not separated), so it only answers them. A tracker hidden on you would be away from its owner."],
+  not_tracker: ["warn", "It answered, but it isn't a tracker that can ring (no AirTag / Find My / standard sound service)."],
+  no_connect: ["warn", "No connection. It may have moved out of range, changed its address, or be busy. Try again when it's close."],
+  busy: ["warn", "That board is already connecting to another device. Try again in a few seconds."],
+};
+function onRing(r) {
+  if (r.t === "ring") {   // started
+    if (det.id === null || (r.i !== undefined && r.i !== det.id)) return;
+    if (r.ok === false) { det.ringing = false; renderRingBtn(); $("ringOut").innerHTML = `<span class="hint">${esc(r.why || "Can't ring that.")}</span>`; return; }
+    $("ringOut").innerHTML = `<span class="hint">Connecting from ${r.via === "this board" ? "the master" : "node " + esc(r.via)}\u2026</span>`;
+    return;
+  }
+  const [tone, text] = RING_TEXT[r.result] || ["warn", "No answer."];
+  if (det.id !== null && (r.m === det.mac || r.late)) {
+    det.ringing = false;
+    clearTimeout(det.ringTimer);
+    renderRingBtn();
+    $("ringOut").innerHTML = `<span style="color:var(${tone === "ok" ? "--accent" : "--warn"})">${text}</span>`;
+  }
+  if (!r.late) addEvent(r.result === "ringing" ? 1 : 0, `RING ${r.m}: ${(RING_TEXT[r.result] || ["", r.result])[1].split(".")[0]}`);
+}
 function onQuery(q) {
   if (q.busy) { $("askOut").innerHTML = `<span class="hint">The board is already asking another device. Try again in a few seconds.</span>`; det.asking = false; renderAskBtn(); return; }
   if (det.id === null || q.m !== det.mac) return;
@@ -3603,6 +3780,9 @@ function renderDetails() {
     ["ROTATIONS", d.o ? `${d.o} address changes stitched together` : "none seen"],
     ["SIGNAL", `${d.r} dBm now · ${d.rx} dBm strongest${distText(d)}`],
     ["CONFIDENCE", `${d.f}%${d.x & 0x10 ? " · strong signature match" : ""}`],
+    ...(d.sep ? [["OWNER", d.sep === 2
+      ? `<b style="color:var(--warn)">away from its owner</b> <span class="hint">(it says so in its broadcast: one hidden on you looks like this, and RING works)</span>`
+      : `near its owner <span class="hint">(its owner's phone has been close by; it won't ring for anyone else)</span>`]] : []),
     ["HEARD", `${d.h} time${d.h === 1 ? "" : "s"} · last ${d.a ? ago(d.a) + " ago" : "just now"}`],
     ...(d.pl ? [["WITH YOU", `heard in ${d.pl} places as you moved${d.fo ? " · <b>following alert raised</b>" : ""}`]] : []),
     ["RADIO", d.k === "w" ? `Wi-Fi channel ${d.ch} (${d.ch > 14 ? "5 GHz" : "2.4 GHz"})`
@@ -3956,7 +4136,8 @@ async function startLink(link) {
     await link.connect();
   } catch (e) {
     state.link = null;
-    if (e.name !== "NotFoundError") alert(e.message || e);
+    const busy = /Failed to open/i.test(e.message || "");
+    if (e.name !== "NotFoundError") alert(busy ? "That port is busy. Another program has it open (a logger, another tab, or pio). Close it and try again." : (e.message || e));
     setLinkUi(false, "not connected");
     return;
   }
@@ -3970,7 +4151,8 @@ async function sendUiOn() {
   if (!state.link) return;
   await state.link.send("ui on");
   if (probesOn) await state.link.send("probes on");
-  if (listWin !== 60) await state.link.send(`list window ${listWin}`);
+  await state.link.send(winCmd(listWin));
+  await state.link.send(`list cat ${state.catFilter || "all"}`);
   // The master timestamps its log with GPS time; until a GPS has a fix it uses this computer's clock.
   await state.link.send(`clock ${Math.floor(Date.now() / 1000)}`);
 }
@@ -4000,6 +4182,7 @@ function setLinkUi(on, text) {
   $("linkDot").classList.toggle("on", on);
   // Disconnected: keep the last picture for review, dimmed, and lock the controls.
   document.body.classList.toggle("stale", !on && !!state.status);
+  if (!on) document.body.classList.remove("sweeping");
   if (!on) { $("settingsBtn").disabled = true; $("deviceBtn").disabled = true; }
   $("linkText").textContent = text;
 }
@@ -4052,7 +4235,11 @@ const CMD_HELP = [
   ["mode split | mode mirror", "how the master shares out work", "master"],
   ["local on | local off", "the master's own radio listens too", "master"],
   ["screens on | screens off", "node screens", "master"],
-  ["node <ID> label <name> | role auto|ble|wifi|both | screen on|off|auto | identify | reboot | forget", "one node's settings (or use EDIT on its card)", "master"],
+  ["wake alerts all|critical|none", "which alerts wake sleeping screens", "master"],
+  ["ring <device id>", "make a tracker play its sound (AirTag, Find My, DULT)", "master"],
+  ["ask <device id>", "connect and read its name, maker, model, battery (the screens' ASK)", "master"],
+  ["myscreen on|off|stealth | myautooff never|30s|1m|5m|15m", "the V8's own screen", "master"],
+  ["node <ID> label <name> | role auto|ble|wifi|both | screen on|off|stealth|auto | autooff never|30s|1m|5m|15m | identify | reboot | forget", "one node's settings (or use EDIT on its card)", "master"],
   ["core <MAC> | core -", "pin this node to one master", "node"],
   ["reboot | factory", "restart / erase all settings", "all"],
 ];
@@ -4105,18 +4292,26 @@ function openSettings() {
   $("settings").showModal();
 }
 $("settingsBtn").onclick = openSettings;
-// One tile = one category on/off. Bulk changes go through the CATEGORIES button.
-$("cats").onclick = async (e) => {
+// A tile lists only its category (click again to show all). On/off lives in CATEGORIES,
+// so a stray click never changes what the cluster scans.
+function setCatFilter(k) {
+  state.catFilter = k || "";
+  const c = CATS[CAT_INDEX[state.catFilter]];
+  $("catChip").hidden = !c;
+  if (c) $("catChip").textContent = `${c.label.toUpperCase()} ONLY ✕`;
+  state.link?.send(`list cat ${state.catFilter || "all"}`);
+  if (state.status) renderStatus();
+  renderDevices();
+}
+$("cats").onclick = (e) => {
   const tile = e.target.closest(".cat");
-  if (!tile || !state.link || !state.status || state.status.role === "node") return;
-  const bit = 1 << +tile.dataset.cat;
-  const mask = (state.status.cats ?? ALL_MASK) ^ bit;
-  state.status.cats = mask;  // show it right away; the next status line confirms
-  renderStatus();
-  await state.link.send(`cats ${mask.toString(16)}`);
-  const c = CATS[+tile.dataset.cat];
-  addEvent(0, `${c.label} ${mask & bit ? "on" : "off"} (${planFor(mask).text.toLowerCase()})`);
+  if (!tile || !state.status || state.status.role === "node") return;
+  const i = +tile.dataset.cat, c = CATS[i];
+  const on = ((state.status.cats ?? ALL_MASK) & (1 << i)) !== 0;
+  if (!on && !(state.status.total?.[c.k])) { openSettings(); return; }
+  setCatFilter(state.catFilter === c.k ? "" : c.k);
 };
+$("catChip").onclick = () => setCatFilter("");
 $("allBtn").onclick = () => { pendingMask = ALL_MASK; renderToggles(); };
 $("survBtn").onclick = () => { pendingMask = SURV_MASK; renderToggles(); };
 $("cancelBtn").onclick = () => $("settings").close();
@@ -4204,6 +4399,11 @@ class A extends Error{constructor(A){super(A),this.name=new.target.name,Object.s
       "Choose <b>UPDATE</b> or <b>FRESH INSTALL</b>, press <b>FLASH</b> and pick the V8's port (<b>USB JTAG/serial debug unit</b>).",
       "Won't connect? Hold the V8's BOOT button while plugging it in, then press FLASH.",
       "A fresh install starts the V8 as the <b>MASTER</b>; change it in SETTINGS if needed." ] },
+    stamp: { title: "M5Stack Stamp-C5 (node)", steps: [
+      "Screw on the antenna it came with first: it has no antenna of its own.",
+      "Plug it in with a <b>data</b> USB-C cable. It uses the C5's own USB and shows up as <b>USB JTAG/serial debug unit</b>.",
+      "Choose <b>FRESH INSTALL</b> the first time, press <b>FLASH</b> and pick that port. Won't connect? Hold G28 to GND while plugging it in.",
+      "It starts as a <b>NODE</b> waiting to be paired: its blue LED blinks slowly. Open pairing on the master (PAIR A NODE, or the V8's screen), hold it close, and ACCEPT. Its LED flashes fast on IDENTIFY." ] },
     heltec: { title: "Heltec Wireless Tracker (LoRa node)", steps: [
       "Plug it in with a data USB-C cable. It uses the ESP32-S3's own USB and shows up as <b>USB JTAG/serial debug unit</b>.",
       "Close anything else using the port (serial monitor, PlatformIO, the Meshtastic app or web flasher).",

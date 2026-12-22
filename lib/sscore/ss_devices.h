@@ -180,7 +180,7 @@ class DeviceTable {
   void idxRemove(size_t slot);
   // Free slots on hand (from a batch eviction or a stitch), and where to look next while
   // the table is still filling, so neither walks the whole table per new device.
-  static constexpr uint8_t kFreeMax = 32;
+  static constexpr uint8_t kFreeMax = 128;
   uint16_t free_[kFreeMax];
   uint8_t n_free_ = 0;
   size_t used_n_ = 0, hint_ = 0;

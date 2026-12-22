@@ -40,7 +40,9 @@ CLK 25, MOSI 32, MISO 39, CS 33, IRQ 36) are the same on both.
 **First start** walks through three screens: tap three crosses (touch calibration,
 works whichever way the panel is wired), pick the board, then a color check with
 *Flip dark/light*, *Swap red/blue* and *Upside down* before **LOOKS GOOD**. The display
-chip is detected by reading its ID; if the screen stays white or garbled, hold
+chip is detected by reading its ID. SETTINGS > *Display* > *Portrait* turns it (two
+tiles across, three-line rows); the touch is set up once for each way round. If the
+screen stays white or garbled, hold
 **BOOT** for 3 s to switch chip and restart. Serial: `cyd setup`,
 `cyd driver auto|ili9341|st7789`, `cyd invert on|off|auto`.
 
@@ -70,11 +72,28 @@ Tabs along the bottom switch screens (the CYD tells the master which one is open
   master keeps the last 30).
 - **CLUSTER**: the master and every node: online, link, packet loss, uptime, battery,
   GPS, and a warning if it last restarted from a crash, a hang or a brownout.
+  Tap a node's row for its page: **LOCATE** (flashes its screen or LED), its screen or LED
+  setting and its auto-off (see *Screen off* below).
 
 **Night theme** (SETTINGS > Theme): red on black with the backlight dimmed, for the
 truck at night.
 
-NODE SCREENS OFF on the master darkens it; a tap wakes it for 30 s.
+**Screen off, auto-off and stealth** (SETTINGS > *Screen*, on the V8 and a CYD):
+- *Brightness*, day and night.
+- *Auto-off*: never, 30 s, 1, 5 or 15 minutes untouched.
+- *Screen*: ON, OFF (asleep until woken) or STEALTH (also the LED and beeps off, and
+  alerts don't wake it).
+- *TURN OFF NOW*.
+
+Off means the backlight off and the panel asleep. **Hold a finger on the screen for half a
+second to wake it**; that press does nothing else. In OFF or STEALTH it goes dark again
+after its auto-off time (30 s if that's never). A new alert wakes it, per the master's
+SETTINGS > *Alerts wake screens* (ALL, CRITICAL, the default, or NONE); never in stealth.
+The settings live on the master: a CYD's are the same as the web page's EDIT > SCREEN /
+AUTO-OFF, the V8's own are on its card (ITS SCREEN) in the web page.
+
+From the CLUSTER screen, tap a node's row for its page: LOCATE, its screen or LED
+(FOLLOW, ON, OFF, STEALTH) and its auto-off. On the V8, its own row opens SETTINGS > Screen.
 
 ### GPS on a CYD (optional)
 
@@ -102,6 +121,53 @@ estimate, altitude, speed and heading, and GPS time. GPS nodes send these detail
 5 s (MSG_GPS); the master answers `gps <node id>`. The CYD's header shows `GPS 12`
 (green, locked) or `GPS --` (searching), and the master posts "GPS lock" / "GPS lost its
 fix" to the events list and the CYDs.
+
+## Marauder V8 master (beta)
+
+`pio run -e v8 -t upload` (or **MARAUDER V8** in FIRMWARE). JCMK's Marauder V8: ESP32-C5,
+2.8" ILI9341 touch screen, SD card, GPS, 18650 holder with a charger and fuel gauge.
+It starts as the **master** and shows the CYD's dashboard on its own screen (same
+screens and taps, built straight from the master's table instead of over the radio).
+
+| | Pins |
+|---|---|
+| Display, touch, SD (one SPI bus) | SCK 6, MISO 2, MOSI 7; display CS 23, DC 24, reset 0, backlight 8; touch CS 3; SD CS 10 |
+| GPS (ATGM336H) | Serial1: RX 14, TX 13; 9600 baud, or whatever speed it answers at (9600 / 115200 / 38400) |
+| Battery gauge | I2C SDA 5, SCL 4: a MAX17048 (0x36) or IP5306 (0x75), found at start |
+| USB | a USB-serial chip on the C5's UART0 (the C5's own USB pins carry the GPS) |
+
+Pin sources: JCMK's Marauder source (SD, GPS, I2C) and a Marauder fork's table for the
+display. Two V8 versions with different pins exist; if the screen stays white or the
+card won't mount, tell us what `v8` prints.
+
+**At start** it prints a hardware check (also `v8` on the console): what answered on
+I2C, the battery gauge and level, PSRAM, the SD card, and whether the GPS is talking
+and at what speed. The first start walks through the CYD's touch calibration and color
+check. SETTINGS > *Display* > *Portrait* switches between landscape and portrait (each keeps its own
+touch setup). SETTINGS > *Pair a node* opens pairing for 2 minutes and lists the nodes
+asking to join: when one is close, its code shows with ACCEPT and IGNORE, same as the
+web page's PAIR A NODE (the V8 has no BOOT button to hold).
+
+**SD card:** for now it logs what the CYD logs (alerts and notices, one file per day in
+/SkySentinel). Logging every device comes next; it needs the V8's PSRAM, which the
+hardware check reports. The card shares the screen's bus, so it's written between
+screen updates.
+
+Not yet: the activity LED (GPIO 28), the HISTORY tab reading this card directly.
+
+## Stamp-C5 node (beta)
+
+`pio run -e stamp -t upload` (or **M5STACK STAMP-C5** in FIRMWARE). M5Stack's Stamp-C5
+(SKU S016): ESP32-C5HF4, 4 MB flash, no PSRAM, IPEX antenna connector (attach the antenna
+it comes with), USB-C on the C5's own USB, battery charger. The C5 node firmware:
+dual-band Wi-Fi, Bluetooth, Zigbee / Thread when the master asks for it.
+
+- **LED:** the blue one on G28. Slow blink: waiting to be paired. Fast: IDENTIFY. (If it's
+  lit when it should be off, the LED is wired the other way: tell us.)
+- **No button:** pair it from the master (CLUSTER > PAIR A NODE, or the V8's screen). To
+  move it to another master, connect the web page to it and press PAIR WITH A MASTER, or
+  send it `pair`.
+- **Node only:** no PSRAM, so as a master it would hold only a few hundred devices.
 
 ## LoRa node (Heltec Wireless Tracker)
 

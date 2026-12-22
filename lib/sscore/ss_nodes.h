@@ -57,7 +57,8 @@ struct NodeInfo {
   Config cfg;                // what we assigned
   // Set by you on the master (kept across reboots by the master, keyed by node id):
   uint8_t force_role = ROLE_AUTO;  // ROLE_BLE / ROLE_WIFI / ROLE_BOTH pin the job; ROLE_ALL = everything, on its own
-  int8_t screen = -1;              // -1 follow the master's setting, 0 off, 1 on
+  int8_t screen = -1;              // -1 follow the master's setting, 0 off, 1 on, 2 stealth
+  uint8_t screen_auto = 0;         // ScreenAuto: its screen turns off after so long untouched
   uint8_t lora_mode = 0;           // LoRa boards: ss_lora.h LoraMode (0 auto)
   uint8_t lora_slot = 0;           //   Meshtastic frequency slot, 1-based (0 = the preset's default)
   int8_t link_mode = -1;           // link to the master: -1 follow the master's LR setting, 0 normal,

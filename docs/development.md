@@ -55,8 +55,11 @@ console warn when the browser can't do USB (Safari, Firefox before 151, phones) 
 Wi-Fi console instead (on a phone, only those two pages show it).
 
     pio run -e c5 -e v8 -e heltec -e cyd -e classic -e tembed
-    python3 tools/build_site.py --version 2.1.7 --git https://github.com/TheRob-N/SkySentinel
+    python3 tools/build_site.py --version 2.2.1 --git https://github.com/TheRob-N/SkySentinel
     -> dist/site/ (upload its contents) and dist/site.zip
+
+A new release changes `SS_RELEASE` in `lib/sscore/ss_version.h` and `UI_RELEASE` (plus the
+version shown in the header) in `webui/index.html`; `tools/test_ssproto.py` fails if they differ.
 
 It's all static files, nothing loaded from other sites. The server needs HTTPS (Web
 Serial only works on secure pages). `downloads/` gets a source archive and SHA256SUMS

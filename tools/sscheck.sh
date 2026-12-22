@@ -33,6 +33,11 @@ def fw(x):
         return "fw 2.1.2-"
     return "fw %s 20%s" % (x["rel"], b[:6]) if len(b) == 10 else "fw " + x["rel"]
 print("  master build: %s" % fw(m))
+if m.get("slowby") and m.get("slow"):
+    print("  slow passes by part: " + ", ".join("%s %d" % kv for kv in m["slowby"].items() if kv[1]))
+if m.get("heaplow"):
+    h = m["heaplow"]
+    print("  free memory low point: %s KB, %s h ago, during %s" % (h["kb"], round(h["ago"] / 3600, 1), h["in"]))
 if "lch" in m:
     c = m.get("lchc") or []
     ml = m.get("lchl") or []

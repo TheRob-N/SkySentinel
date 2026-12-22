@@ -117,9 +117,11 @@ Device* DeviceTable::alloc(uint32_t now_ms) {
     }
   }
   // Full: evict the stalest, fakes (spam) first so a flood can't push real devices out.
-  // One pass picks a batch (1/64 of the table, at least 1), so a flood of new devices
-  // costs one walk per batch instead of one per device.
-  size_t want = cap_ / 64;
+  // One pass picks a batch (1/16 of the table, at least 1), so new devices cost one walk
+  // per batch instead of one per device. On the master the walk crosses ~320 KB of PSRAM
+  // (2048 devices); at 1/64 it came round every 32 new devices and pushed the filing past
+  // its time budget, so node reports were skipped (Dec 2026: 5881 frames in 3.6 days).
+  size_t want = cap_ / 16;
   if (want < 1) want = 1;
   if (want > kFreeMax) want = kFreeMax;
   uint16_t pick[kFreeMax];
@@ -128,13 +130,19 @@ Device* DeviceTable::alloc(uint32_t now_ms) {
     if (dev_[a].spoofed != dev_[b].spoofed) return dev_[a].spoofed;
     return dev_[a].last_ms < dev_[b].last_ms;
   };
+  size_t worst = 0;   // the newest of the picks: replaced when an older one turns up
+  auto findWorst = [&]() {
+    worst = 0;
+    for (size_t k = 1; k < np; ++k) if (older(pick[worst], pick[k])) worst = k;
+  };
   for (size_t i = 0; i < cap_; ++i) {
     if (!dev_[i].used) { pick[0] = (uint16_t)i; np = 1; want = 1; break; }   // one turned up after all
-    if (np < want) { pick[np++] = (uint16_t)i; }
-    else {
-      size_t worst = 0;   // the newest of the picks: replace it if this one is older
-      for (size_t k = 1; k < np; ++k) if (older(pick[worst], pick[k])) worst = k;
-      if (older(i, pick[worst])) pick[worst] = (uint16_t)i;
+    if (np < want) {
+      pick[np++] = (uint16_t)i;
+      if (np == want) findWorst();
+    } else if (older(i, pick[worst])) {
+      pick[worst] = (uint16_t)i;
+      findWorst();
     }
   }
   if (!np) return nullptr;

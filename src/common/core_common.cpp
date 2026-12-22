@@ -1,6 +1,8 @@
 #include "core_common.h"
 
 #include <new>
+#include <algorithm>
+#include <functional>
 
 #include <esp_heap_caps.h>
 
@@ -13,6 +15,12 @@ namespace ss {
 bool g_jsonOn = true;
 volatile uint32_t g_usbWriteMs = 0;
 bool g_uiOn = false;
+// The web page renews "ui on" every 20 s (2.1.8+). Without a renewal for this long the page
+// is gone: stop the device list (about 170 ms of USB writing a second with a full table,
+// which the laptop logger doesn't need) and go back to the default window and categories.
+// A 2.1.7 page doesn't renew, but asks again by itself 3 s after the list stops.
+static constexpr uint32_t kUiLeaseMs = 60000;
+static uint32_t g_uiSeenMs = 0;
 bool g_webOn = false;
 OutTee Out;
 DashAlerts* g_dashAlerts = nullptr;
@@ -119,6 +127,7 @@ void emitDevice(const Device& d, const char* why) {
                 d.conf, (d.flags & SF_STRONG_MATCH) ? "true" : "false", d.rssi_last, d.channel, d.rotations,
                 (unsigned long)d.fp, (d.flags & SF_RANDOM_ADDR) ? "true" : "false");
   if (d.company != 0xFFFF) Out.printf(",\"company\":%u", d.company);
+  if (trackerOwner(d.sig_id)) Out.printf(",\"sep\":%u", trackerOwner(d.sig_id));   // 1 near owner, 2 separated
   if (d.name[0]) { Out.print(",\"name\":"); jsonStr(d.name); }
   if (d.spoofed) Out.print(",\"spoofed\":true");
   if (d.alias_of) Out.printf(",\"alias_of\":%lu", (unsigned long)d.alias_of);
@@ -140,6 +149,25 @@ void emitDevice(const Device& d, const char* why) {
 }
 
 void emitEvent(const Event& ev, int slot) {
+  if (ev.type == EV_RING) {   // a RING's answer: a notice on the screens, and the web page's dialog
+    if (g_dashAlerts) {
+      char text[kDashAlertText + 1];
+      const char* what = ev.count == RK_AIRTAG ? "AirTag" : "Tracker";
+      if (ev.channel == RING_RINGING) snprintf(text, sizeof(text), "%s ringing: listen", what);
+      else if (ev.channel == RING_SENT) snprintf(text, sizeof(text), "%s asked to ring", what);
+      else if (ev.channel == RING_REFUSED) snprintf(text, sizeof(text), "%s won't ring: near owner", what);
+      else if (ev.channel == RING_NOT_TRACKER) snprintf(text, sizeof(text), "Not a tracker that rings");
+      else if (ev.channel == RING_BUSY) snprintf(text, sizeof(text), "Ring: board busy, try again");
+      else snprintf(text, sizeof(text), "Ring: no connection");
+      g_dashAlerts->raise(1, CAT_TRACKER, text, millis());
+    }
+    if (!g_jsonOn) return;
+    Out.printf("{\"t\":\"event\",\"event\":\"ring\",\"slot\":%d,\"result\":\"%s\",\"kind\":\"%s\",\"src\":", slot,
+               ringResultName(ev.channel), ev.count == RK_AIRTAG ? "airtag" : ev.count == RK_DULT ? "dult" : "none");
+    jsonMac(ev.src);
+    Out.println("}");
+    return;
+  }
   logger::event(ev);
   if (g_dashAlerts) {
     char text[kDashAlertText + 1];
@@ -219,6 +247,7 @@ void emitCounts(const DeviceTable& table, uint32_t now_ms) {
 
 bool g_probesOn = false;
 uint32_t g_listWindowMs = 60000;
+uint8_t g_listCat = 0xFF;   // LIVE DEVICES: one category only ("list cat <name>"), 0xFF = all
 // Allocated on first use: only a board with a device table files notes, and the
 // CYD (an ESP32 with Classic Bluetooth) has no RAM to spare for it.
 using Notes = NoteRing<192>;
@@ -369,10 +398,21 @@ void emitFollow(const DeviceTable& table, const FollowAlert& a) {
 }
 
 bool handleCommonCommand(const String& line) {
-  if (line == "ui on") { g_uiOn = true; g_jsonOn = true; Out.println("{\"t\":\"ack\",\"cmd\":\"ui on\"}"); return true; }
+  if (line == "ui on") { g_uiOn = true; g_uiSeenMs = millis(); g_jsonOn = true; Out.println("{\"t\":\"ack\",\"cmd\":\"ui on\"}"); return true; }
   if (line == "ui off") { g_uiOn = false; return true; }
   if (line == "json on") { g_jsonOn = true; return true; }
   if (line == "json off") { g_jsonOn = false; return true; }
+  if (line == "list window session") {   // everything still in the table since the start
+    g_listWindowMs = 0;
+    return true;
+  }
+  if (line.startsWith("list cat ")) {   // one category (its short name), or "all"
+    const String n = line.substring(9);
+    g_listCat = 0xFF;
+    for (uint8_t c = 0; c < CAT_COUNT; ++c)
+      if (n == categoryName(c)) g_listCat = c;
+    return true;
+  }
   if (line.startsWith("list window ")) {
     // How far back the web page's LIVE DEVICES list goes: 30 s to 2 hours (the table
     // keeps the most recent few hundred devices, so a busy place shortens it anyway).
@@ -392,6 +432,11 @@ bool handleCommonCommand(const String& line) {
 }
 
 void emitDeviceList(const DeviceTable& table, uint32_t now_ms, size_t max_devices) {
+  if (g_uiOn && now_ms - g_uiSeenMs > kUiLeaseMs) {
+    g_uiOn = false;
+    g_listWindowMs = 60000;
+    g_listCat = 0xFF;
+  }
   if (!g_jsonOn || !(g_uiOn || g_webOn)) return;
   // Pick the top N by (confidence, recency) without allocating: repeated passes over
   // a small "already sent" threshold would be O(n^2); instead do a simple selection
@@ -401,27 +446,38 @@ void emitDeviceList(const DeviceTable& table, uint32_t now_ms, size_t max_device
     return ((uint32_t)d.conf << 16) | (age > 0xFFFF ? 0 : 0xFFFF - age);
   };
   auto listed = [&](const Device& d) {
-    return !d.hidden && !d.alias_of && !d.spoofed && (int32_t)(now_ms - d.last_ms) <= (int32_t)g_listWindowMs;
+    if (d.hidden || d.alias_of || d.spoofed) return false;
+    if (g_listCat != 0xFF && d.category != g_listCat) return false;
+    return g_listWindowMs == 0 || (int32_t)(now_ms - d.last_ms) <= (int32_t)g_listWindowMs;
   };
-  size_t eligible = 0;
-  table.forEach([&](const Device& d) { if (listed(d)) ++eligible; });
-  uint32_t cutoff = 0;
-  if (eligible > max_devices) {
-    // Binary search the score threshold that keeps at most max_devices.
-    uint32_t lo = 0, hi = 0xFFFFFFFFu;
-    while (lo < hi) {
-      const uint32_t mid = lo + (hi - lo) / 2;
-      size_t n = 0;
-      table.forEach([&](const Device& d) { if (listed(d) && score(d) > mid) ++n; });
-      if (n > max_devices) lo = mid + 1; else hi = mid;
+  // One pass keeps the best max_devices scores in a small min-heap; the smallest of them
+  // is the cut-off. (2.1.7 binary-searched it: ~33 passes over the whole table, slow with
+  // a full 2048-device table in PSRAM and the SESSION window.)
+  static constexpr size_t kCap = 256;
+  static uint32_t top[kCap];
+  if (max_devices > kCap) max_devices = kCap;
+  size_t eligible = 0, nTop = 0;
+  table.forEach([&](const Device& d) {
+    if (!listed(d)) return;
+    ++eligible;
+    const uint32_t s = score(d);
+    if (nTop < max_devices) {
+      top[nTop++] = s;
+      std::push_heap(top, top + nTop, std::greater<uint32_t>());
+    } else if (s > top[0]) {
+      std::pop_heap(top, top + nTop, std::greater<uint32_t>());
+      top[nTop - 1] = s;
+      std::push_heap(top, top + nTop, std::greater<uint32_t>());
     }
-    cutoff = lo;
-  }
+  });
+  const uint32_t cutoff = eligible > max_devices && nTop ? top[0] : 0;
+  size_t sent = 0;
   Out.printf("{\"t\":\"devs\",\"ms\":%lu,\"n\":%u,\"win\":%lu,\"d\":[", (unsigned long)now_ms, (unsigned)eligible,
              (unsigned long)(g_listWindowMs / 1000));
   bool first = true;
   table.forEach([&](const Device& d) {
-    if (!listed(d) || (eligible > max_devices && score(d) <= cutoff)) return;
+    if (!listed(d) || sent >= max_devices || (eligible > max_devices && score(d) < cutoff)) return;
+    ++sent;
     Out.printf("%s{\"i\":%lu,\"m\":", first ? "" : ",", (unsigned long)d.id);
     jsonMac(d.addr);
     Out.printf(",\"c\":\"%s\",\"s\":", categoryName(d.category));
@@ -430,6 +486,7 @@ void emitDeviceList(const DeviceTable& table, uint32_t now_ms, size_t max_device
                   d.conf, d.rssi_last, d.rssi_max, (unsigned long)((now_ms - d.last_ms) / 1000), d.rotations,
                   radioLetter(d.radio), (unsigned long)d.hits, d.channel, d.flags);
     if (d.aliases) Out.printf(",\"al\":%u", d.aliases);
+    if (trackerOwner(d.sig_id)) Out.printf(",\"sep\":%u", trackerOwner(d.sig_id));
     {  // the node that hears it best: [slot, rssi, how many nodes heard it in the last minute]
       int8_t br;
       uint8_t cnt;
@@ -456,14 +513,15 @@ void emitDeviceList(const DeviceTable& table, uint32_t now_ms, size_t max_device
   Out.println("]}");
 }
 
-void dumpDevices(const DeviceTable& table, uint32_t now_ms) {
+void dumpDevices(const DeviceTable& table, uint32_t now_ms, uint32_t window_ms) {
   table.forEach([&](const Device& d) {
-    if (now_ms - d.last_ms > 60000 || (d.hidden && !d.spoofed)) return;
+    if ((window_ms && (int32_t)(now_ms - d.last_ms) > (int32_t)window_ms) || (d.hidden && !d.spoofed)) return;
     char m[18];
     formatMac(d.addr, m);
     const char* tag = d.spoofed ? " [SPOOFED]" : (d.alias_of ? " [same AP]" : "");
-    Out.printf("  #%-5lu %s %-10s %-34s conf %3u rssi %4d rot %u %s%s\n", (unsigned long)d.id, m,
-                  categoryName(d.category), sigName(d.sig_id), d.conf, d.rssi_last, d.rotations, d.name, tag);
+    Out.printf("  #%-5lu %s %-10s %-34s conf %3u rssi %4d rot %u %lus ago %s%s\n", (unsigned long)d.id, m,
+                  categoryName(d.category), sigName(d.sig_id), d.conf, d.rssi_last, d.rotations,
+                  (unsigned long)((now_ms - d.last_ms) / 1000), d.name, tag);
   });
 }
 

@@ -28,15 +28,17 @@ Nodes join a master only after you pair them, so strangers' boards can't join yo
 cluster and yours won't join theirs.
 
 **Doing it:** on the master's web page, CLUSTER > **PAIR A NODE** (also in SETTINGS),
-then follow the steps in that dialog:
+or on a Marauder V8 master's screen, SETTINGS > *Pair a node*; then:
 
 1. Get the node ready. A new board (or one just updated from older firmware) waits
    on its own. A board paired elsewhere: hold **BOOT** 5 s (C5 DevKit GPIO 28, Heltec
    and ESP32 GPIO 0), or on a CYD SETTINGS > *Pair with a master* (tap twice), or
-   `pair` on its serial console. Waiting boards blink their LED blue slowly or say
+   **PAIR WITH A MASTER** in the NODE panel when the web page is connected to the node
+   (it asks first), or `pair` on its serial console (`echo pair >> ~/node.cmd` with the
+   laptop logger). Waiting boards blink their LED blue slowly or say
    NOT PAIRED YET on their screen.
 2. Bring it within arm's reach of the master and press START PAIRING (2 minutes).
-   Holding BOOT 5 s on a master opens pairing too.
+   Holding BOOT 5 s on a master opens pairing too (not on the V8: use its screen).
 3. Boards with a screen show a 6-digit code that must match the master's list;
    screenless ones flash their LED white on IDENTIFY.
 4. ACCEPT. The node saves the key and the master's address, restarts and joins.
@@ -197,8 +199,13 @@ The Heltec's 0.96" screen shows SKYSENTINEL, the role and battery, the master it
 linked to with link signal (OK once it has its orders), what it's scanning, LoRa
 status and packets, and sightings sent and uptime. SETTINGS → Master → **Node
 screens** turns every node's screen and backlight off or on (sent with the master's
-orders; `screens on|off`). A Heltec running standalone or as master has its own
-`screen on|off`. Pins come from Meshtastic's variant for the V1.1 board (ST7735S CS 38,
+orders; `screens on|off`). Per node (EDIT on its card): SCREEN FOLLOW / ON / OFF /
+STEALTH and AUTO-OFF (`node <ID> screen on|off|stealth|auto`, `node <ID> autooff
+never|30s|1m|5m|15m`). A dark Heltec wakes for a while with a short press of PRG (BOOT);
+a T-Embed with any button, a CYD or V8 with a finger held on the screen. STEALTH also
+keeps LEDs dark and beeps off, and alerts never wake it; otherwise SETTINGS > Master >
+*Alerts wake screens* (`wake alerts all|critical|none`) decides. A Heltec running
+standalone or as master has its own `screen on|off`. Pins come from Meshtastic's variant for the V1.1 board (ST7735S CS 38,
 DC 40, MOSI 42, SCK 41, RST 39, backlight 21, offsets 26/1); if colors come up
 inverted or the picture is shifted, `SS_TFT_INVERT` and `SS_TFT_COL_OFFSET` /
 `SS_TFT_ROW_OFFSET` in `src/common/node_display.cpp` fix it.

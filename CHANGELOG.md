@@ -1,11 +1,182 @@
 # Changelog
 
+## 2.2.1 (2026-12-22)
+
+Flash every board: the link, screen and tracker changes touch all of them.
+
+- **V8 no longer sluggish.** The screen and the SD card now run in a task of their own. A full redraw
+  used to hold up the master's loop for most of a second (slow passes of 750 to 1000 ms), which also
+  made taps lag or get lost. The `v8` command shows whether the screen task is running.
+- **M5Stack Stamp-C5 as a node.** New `stamp` build (4 MB, no PSRAM, the C5 node's Wi-Fi trim). The
+  blue LED on G28 shows its state; there's no button, so pair it from the console or web UI.
+  It doesn't ask the core to start PSRAM (it has none): that second probe crashed it at boot.
+- **Firmware version on the screens:** the V8 and CYD SETTINGS title, the T-Embed SETTINGS
+  header, and the Heltec's LoRa line all show it now.
+- **Alert banner no longer flickers** on the V8 and CYD: only the age and device count are redrawn each second, in place.
+- **Web page radar sweep** only turns while connected to a master; otherwise it holds still, line only (no trail).
+- **V8 console at 921600 baud.** At 115200 the V8's USB-serial chip carries only ~11 KB/s, and
+  printing the device list for the page held the master's loop for over a second. The web page
+  and `sslog.py` try 921600 first on USB-serial boards and fall back to 115200 by themselves.
+- **LED boards show they're running, with a stealth mode.** The Stamp-C5's blue LED, the Classic
+  DevKit's GPIO 2 LED and the C5 DevKit's RGB LED stay lit (dim green on the RGB) while paired. EDIT
+  on the node's card > LED: OFF is stealth (dark; IDENTIFY still flashes). FOLLOW MASTER uses the
+  master's node-screens setting.
+- **RING a tracker.** A RING button in a device's details (web page) and on a tracker's page
+  (V8, CYD) makes an AirTag, another Find My item or a tracker on the Apple / Google standard
+  (DULT) play its sound, so you can find one hidden on you. The board that hears it best
+  connects for a few seconds. Trackers only ring for a stranger when they're away from their
+  owner; the answer (ringing, refused, not a tracker, no connection) shows in the dialog,
+  EVENTS and on the screens. Console: `ring <device id>`. On the web page RING sits next to THIS IS
+  MINE at the bottom of the details, always in view.
+- **Screen on after boot (V8 / CYD).** A screen set to OFF went dark right after the boot
+  screen. It now stays on for one full window after boot (the auto-off time, or 30 s when set
+  OFF), as after a touch. Stealth stays dark.
+- **V8 battery: USB only when charging.** A freshly charged cell reads 4.1 V or more on its
+  own, so the V8 said "USB" unplugged. It now says USB only when the gauge shows the charge
+  rising (over about +1 %/h), and holds it until a real drain: three reads under about
+  -3 %/h with the voltage 25 mV or more below where it sat on USB. A full cell settling
+  after top-ups no longer flips the display between USB and 91 %. The
+  status adds the cell voltage and the gauge's rate (`batt_mv`, `batt_rate`).
+- **V8 battery reads full when full.** The gauge takes 4.20 V as full, but the V8's charger
+  stops near 4.12 V, so a full cell read 91 %. The percentage is scaled so 4.13 V (about 92 %
+  raw) shows 99 %.
+- **SD card at power-up (V8).** The first mount after power-up could fail with the card
+  answering, so the boot screen said "unformatted" until the 30 s retry mounted it. A failed
+  mount now gets one more try at 4 MHz before the card is called unformatted.
+- **Heartbeats every 5 s, as meant.** The report cycle and the heartbeat both run every 5 s
+  and drift apart; a cycle a few ms early skipped the heartbeat to the next one, so it went
+  out every 10 s. With a 20 s cutoff that left two chances, and a node scanning Bluetooth
+  full time lost the master. A heartbeat now goes out when due within 300 ms.
+- **Nodes hear the master's answer.** After each heartbeat a node now listens up to 1 s for
+  the master's answer (it was 400 ms), and stops 40 ms after it comes, so the longer window
+  costs Bluetooth time only when the master is slow. A T-Embed scanning Bluetooth full time
+  missed most answers and lost the master in bursts (about 45 minutes every 4 hours). After
+  8 s with no answer a node also checks in every second, with a longer listen, before the
+  20 s cutoff. The status shows the quiet spells (`quiet`) and the master's answer time,
+  last and most (`beat_ms`); a spell of 12 s or more is logged.
+- **The laptop logger re-checks the speed.** If 20 lines in a row come out garbled (the speed
+  check guessed wrong while the board was busy or restarting), `sslog.py` closes the port and
+  checks the speed again.
+- **ASK and RING on the screens.** A Bluetooth LE device's page on the V8 and CYD has ASK
+  (the master connects and reads its name, maker, model, firmware, battery and services;
+  the answer shows as "Asked" on the page) and, for a tracker, RING, greyed out when it's
+  near its owner. Console: `ask <device id>`.
+- **Trackers away from their owner.** SkySentinel now reads whether a tracker says its owner
+  is close by: Find My's full-key frame, Google Find Hub's frame 0x41 (unwanted-tracking
+  protection) and the near-owner bit of the Apple / Google standard (0xFCB2). Details show
+  OWNER: away / near. A tracker away from its owner raises the red alert, and RING is off,
+  with a note, for one near its owner (it won't ring for anyone else).
+- **More headroom on the V8.** Its free internal memory dipped to 0 to 2 KB for moments
+  (Wi-Fi and Bluetooth need that memory). The serial buffer is back to 8 KB, the SD card's
+  record queue and the RING / ASK workers' stacks live in PSRAM, and ordinary allocations
+  from 512 bytes go to PSRAM. A failed allocation is now logged (size, memory kind, who
+  asked) and shown in the status as `allocfail`; the low-point line adds the largest free
+  block.
+- **No more flashing screens.** Every V8 and CYD screen was checked for the clear-and-redraw
+  that blinks when numbers move; these now draw the moving part over itself: the dashboard tiles'
+  counts, the title bar (GPS, battery, boards), the list titles ("1-6 of 42"), EVENTS' ages, a
+  device's details (signal, seen, hits), SETTINGS' SD line, the SD page's count and the
+  "Looking for master" dots. The Heltec's status lines too.
+- **Screen off, auto-off and stealth.** Off is the backlight off and the panel asleep. Every
+  screen board can be set ON, OFF (asleep until woken) or STEALTH (also LEDs and beeps off,
+  alerts don't wake it), with auto-off after 30 s, 1, 5 or 15 minutes. Wake a V8 or CYD by
+  holding a finger on the screen for half a second (that press does nothing else), a T-Embed
+  with a button, a Heltec with a short press of PRG. The master's SETTINGS > *Alerts wake
+  screens* (ALL / CRITICAL / NONE) is sent to the whole cluster. Set them on the web page
+  (EDIT on a node's card; the V8's own on its card), on the V8 or CYD's SETTINGS > Screen,
+  or from the CLUSTER screen: tap a node's row for its page (LOCATE, screen or LED, auto-off). The page redraws
+  only what changes, so it doesn't flash as the node's row updates.
+- **DEVICES and CLUSTER no longer flicker on the V8:** each row is drawn off-screen (it has PSRAM)
+  and sent to the panel in one go. The row's pixels are kept in PSRAM, not the master's working memory.
+- **No more phantom taps on the V8.** A tap needs 3 touch readings in a row at about the same
+  spot. With the screen in its own task the panel is read every few ms, and single noisy readings
+  were landing as taps (they turned Skimmers and Phones off right after a flash).
+- **CLOSEST list no longer flickers** on the V8 and CYD: only the signal is redrawn each second.
+- **Screen tiles need two taps** to turn a category on or off (the first shows "OFF?" for 3 s): a
+  stray touch on the V8 or CYD dashboard was quietly switching categories off for the whole cluster.
+- **Identify is easier to see** on boards with only an LED: it flashes twice a second (was four),
+  and waiting-to-pair is a short blip every 2 s. Type `identify` in a board's own console to test it.
+  The Classic DevKit now drives the blue LED on GPIO 2 (its board file named no LED, so it never flashed).
+- **Zigbee / Thread listening starts on the C5 again.** The radio's callbacks are now registered
+  before it's switched on; ESP-IDF 5.5 refused them afterwards, so 802.15.4 never started.
+- **Portrait or landscape** on the V8 and the CYD: SETTINGS > *Display* > *Portrait*. Every screen has
+  a layout for both: in portrait the tiles go two across, and DEVICES, EVENTS and CLUSTER
+  get three lines a row. Each way round keeps its own touch setup (three crosses the first
+  time). Console: `cyd screen portrait|landscape`.
+- **Pair nodes from the V8's screen:** SETTINGS > *Pair a node* opens pairing and lists
+  the nodes asking to join, with their code, ACCEPT and IGNORE (and OPEN / CLOSE).
+- V8: the battery shows USB when it reads the charger with no cell (was a made-up 99%);
+  no beep settings (no speaker).
+- Long text on the small screens wraps instead of being cut off.
+- **Web page, connected to a node: PAIR WITH A MASTER** in the NODE panel. It asks
+  first (the node forgets its master and restarts), then waits to be paired.
+- The V8's PAIR screen no longer flickers: only the countdown and signals redraw.
+- **The master can have a name:** click its card in CLUSTER > NAME > SAVE, or `label <name>`
+  (`label -` clears it). Shown on its card, in the CLUSTER lists on the CYD / T-Embed
+  screens, and on the V8's SETTINGS.
+
+## 2.2.0 (2026-12-08)
+
+Flash the Marauder V8 (it becomes the master). The C5 DevKit that was the master goes
+back to being a node: flash it too, then SETTINGS > ROLE > NODE and pair it to the V8.
+Other nodes stay on 2.1.8.
+
+- **Marauder V8 as the master (beta).** The CYD's touch dashboard on the V8's own
+  2.8" screen (latest alert, tiles, closest devices, DEVICES / EVENTS / CLUSTER, settings),
+  built straight from the master's table. Its SD card logs alerts and notices like the
+  CYD's. GPS (finds the receiver's speed by itself), battery level from the fuel gauge,
+  and a hardware check at start and on `v8`: I2C devices, gauge, PSRAM, SD card, GPS.
+  SETTINGS > *Pair a node* opens pairing. Logging every device to the card is next.
+- The master's `slowby` gains `screen` (time spent drawing the V8's screen).
+
+## 2.1.9 (2026-12-07)
+
+Flash the master only (it carries the web page). Nodes stay on 2.1.8.
+
+- **The master stops sending the live device list a minute after the web page goes
+  away.** A page used to leave it on until the next restart, so the master kept writing
+  the list to USB every second for the laptop logger, which doesn't need it: about 170 ms
+  of every second with a full table, and most of master.log. The page now renews it
+  every 20 s; when it lapses, the list window and category go back to the defaults.
+  A 2.1.8 page still works (it asks again 3 s after the list stops).
+- **A full device table costs the master less.** Making room now frees 1/16 of the table
+  per walk (was 1/64) and the walk itself does less work. With the table full the master
+  had been skipping node reports to keep up (5881 frames in 3.6 days).
+
+## 2.1.8 (2026-12-03)
+
+Flash the master (it carries the web page) and the Heltec (GPS). Nodes on 2.1.6 or 2.1.7
+still work; flash them to 2.1.8 when convenient for 2.1.7's node features (tire sensors on
+the T-Embed, new attack-firmware names, CSA and SAE flood alarms).
+
+- **GPS "clock jump" needs a real fix.** The clock check now only counts with 4 or more
+  satellites in the fix. With fewer, the receiver's time comes from its own estimate and
+  jumps when it reacquires (a false spoof alarm on the Heltec with 2 satellites).
+- **LIVE DEVICES costs the master less.** Picking the 150 devices to send now takes one
+  pass over the table instead of about 33, which mattered with SESSION and a full table.
+- **The master reports where its time and memory go:** `slowby` (slow passes by the part
+  of the loop that took longest), `heaplow` (the free-memory low point, when and during
+  what), and a `[mem]` line when the low point drops under 40 KB. sscheck prints both.
+- **Web page:** a busy port says so ("another program has it open") instead of "Failed to
+  open serial port", and the LIVE DEVICES header matches the saved window when the page
+  loads.
+- **Build pinned to pioarduino 55.03.313** (Arduino-ESP32 3.3). The "stable" link now
+  gives Arduino-ESP32 4.0, which this code doesn't build with yet. The first build after
+  updating downloads that platform once.
+- **Docs:** devices outside the surveillance categories aren't logged on the cluster
+  until full logging on the V8 (console.md).
+
 ## 2.1.7 (2026-11-24)
 
 Flash every board: the master for HISTORY's logging and the track fix, the T-Embed for
 tire sensors, and every Wi-Fi / Bluetooth node for the new names and attack alarms. A
 2.1.6 board still works in the cluster.
 
+- **LIVE DEVICES: SESSION and category tiles.** SESSION lists everything since the master
+  started. Clicking a category tile now lists only that category (the master filters, so
+  it isn't crowded out); turning categories on or off is only in CATEGORIES, so a stray
+  click no longer changes what the cluster scans. `devices` takes a window:
+  `devices 3600`, `devices all`, and shows how long ago each was heard.
 - **HISTORY page** (full width, in place of the live view): the detection log day by day from a CYD's SD card (through the master)
   or the master's own log. LAST 24 H / LAST 48 H / a calendar; DOWNLOAD asks first (the CYD
   pauses Classic Bluetooth while it sends) and only fetches what this browser doesn't have
@@ -15,6 +186,8 @@ tire sensors, and every Wi-Fi / Bluetooth node for the new names and attack alar
   today`), so history shows each day a device was around, and notices below 50 are
   logged too. Constraint, documented: the CYD logs alerts and notices only; logging
   every device waits for a Marauder V8 master.
+- **The console shows its own version** next to the logo, and turns it amber with the
+  board's version beside it ("2.1.7 · board 2.1.6") when the two don't match.
 - **Fix: track points.** The log added a "track" row whenever the position moved about 5 m
   (meant to be 50 m), so a parked GPS's wander logged one a minute. Now 50 m, measured
   properly.

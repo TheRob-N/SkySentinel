@@ -24,8 +24,16 @@ device types that devices announce themselves (earbuds, headset, watch...),
 a detail view for any row (click it) with a live, decoded view of what a BLE device
 is broadcasting,
 address behavior (fixed, random, or rotations stitched), access point SSIDs (click "+N networks" for every network a router broadcasts), alert banner and event log. CATEGORIES sets
-what to scan for and previews the scan plan (click a single tile to turn just that category on or off). SETTINGS changes role, cluster key and
+what to scan for and previews the scan plan (the tiles no longer turn categories on or off; clicking one lists only that category, see below). SETTINGS changes role, cluster key and
 master options. DAY / NIGHT switches theme (night is red, remembered per browser).
+
+LIVE DEVICES goes back 1 MIN, 5 MIN, 15 MIN, 1 HR or SESSION (everything the master
+still holds since it started; a busy place pushes the oldest out of its few hundred
+slots). Click a category tile to list only that category, for example the Vehicles
+tile shows the one vehicle counted this session; a chip above the list (VEHICLES ONLY ✕)
+or a second click shows everything again. The master does the filtering, so the list
+still has room for that category on a busy day. A tile for a category that's off opens
+CATEGORIES.
 
 On Linux, if the port isn't listed or won't open: `sudo usermod -aG dialout $USER`,
 then log out and in. After a role change the board reboots; the page waits and
@@ -89,8 +97,9 @@ over Wi-Fi). Flashing uses Espressif's esptool-js (Apache-2.0), bundled in the p
 
 Every role: `role <r>` · `setup <r> [key]` · `setup done|reset` · `key <text>|-` ·
 `wifi on|off <password|-> <name>` (standalone and master) ·
-`status` · `reboot` · `factory` · `json on|off` · `ui on|off`
-Standalone and master: `cats all` · `cats surv` · `cats <hex>` · `devices` · `aps <id>`
+`status` · `reboot` · `factory` · `json on|off` · `ui on|off` (the live device list; `ui on` lasts a minute, the web page renews it)
+Standalone and master: `cats all` · `cats surv` · `cats <hex>` · `label <name>|-` (this board's own name) · `devices [seconds|all]` (default the last minute) · `aps <id>` ·
+`list window <seconds>|session` · `list cat <name>|all` (what the web page's LIVE DEVICES gets)
 Master: `mode split|mirror` · `local on|off` · `linkch auto|survey|1|6|11`. Node: `core <mac>|-` (pin to one master).
 
 Category bits (32-bit since 2.1.6): flock (ALPR) 0x2, bodycam 0x4, tracker 0x8, glasses
@@ -108,7 +117,8 @@ board a command, write it to the logger's mailbox, `~/name.cmd`
 USB a second program on the port has left the board's USB output stuck until a reset.
 `tools/sscheck.sh` reads the logs (`master.log`, `devkit.log`, `cyd.log` in your home
 folder) and prints one health summary: per-node loss, restarts and why, the master's USB
-and memory. `bletest` (any C5 / S3 board) runs a 3-minute Bluetooth self-test and prints
+and memory, including slow passes by the part of the loop that took longest and the
+free-memory low point (when, and during what). `bletest` (any C5 / S3 board) runs a 3-minute Bluetooth self-test and prints
 how much it hears with Wi-Fi parked, hopping and scanning; use it on a new board.
 
 JSON lines: `{"t":"status",...}` every second (role, setup, scan plan, nodes, now/total
@@ -163,7 +173,10 @@ minutes and the CYD writing it to the card. The CYD is the tightest board for me
 (about 23 KB free, its largest free block about 14 KB), and SD writes stall for 50 to
 200 ms at times, so it would risk crashes and a laggy dashboard. Full logging is planned
 for a Marauder V8 master, which has PSRAM and its own SD slot and would write its own
-device table with nothing extra over the radio (waits on V8 SD support).
+device table with nothing extra over the radio (waits on V8 SD support). Until then,
+devices in categories that aren't surveillance (Vehicles, Sub-GHz, LoRa and the rest)
+aren't logged anywhere on the cluster. They live only in the master's memory until it
+restarts, or in the laptop logger's file if one is running.
 
 ### HISTORY
 

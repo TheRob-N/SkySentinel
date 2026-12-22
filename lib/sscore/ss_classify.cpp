@@ -397,10 +397,16 @@ Match classifyBle(const BleAdv& a) {
   if (hasUuid16(a, kSmartTagUuid)) return mk(CAT_TRACKER, SIG_SMARTTAG, 85, true);
   for (uint16_t u : kTileUuids) if (hasUuid16(a, u)) return mk(CAT_TRACKER, SIG_TILE, 85, true);
   if (const BleSvcData* s = svcData(a, kEddystoneUuid)) {
-    if (s->len >= 1 && (s->data[0] == 0x40 || s->data[0] == 0x41)) return mk(CAT_TRACKER, SIG_GOOGLE_FMDN, 85, true);
+    // 0x40: normal; 0x41: unwanted-tracking protection mode (away from its owner)
+    if (s->len >= 1 && s->data[0] == 0x41) return mk(CAT_TRACKER, SIG_GOOGLE_FMDN_SEPARATED, 90, true);
+    if (s->len >= 1 && s->data[0] == 0x40) return mk(CAT_TRACKER, SIG_GOOGLE_FMDN, 85, true);
   }
   for (uint16_t u : kChipoloUuids) if (hasUuid16(a, u) || svcData(a, u)) return mk(CAT_TRACKER, SIG_CHIPOLO, 85, true);
   if (a.has_company && a.company == kCoChipolo) return mk(CAT_TRACKER, SIG_CHIPOLO, 75, true);
+  if (const BleSvcData* s = svcData(a, kDultUuid)) {   // network ID, then the near-owner bit (bit 0)
+    if (s->len >= 2) return (s->data[1] & 0x01) ? mk(CAT_TRACKER, SIG_DULT_NEAR_OWNER, 50, false)
+                                                 : mk(CAT_TRACKER, SIG_DULT_SEPARATED, 80, true);
+  }
   if (hasUuid16(a, kDultUuid)) return mk(CAT_TRACKER, SIG_DULT, 70, false);
   if (hasUuid16(a, kFindMyAccessoryUuid)) return mk(CAT_TRACKER, SIG_FINDMY_ACCESSORY, 60, false);
 
@@ -939,6 +945,9 @@ const char* sigName(uint16_t id) {
     case SIG_SMARTTAG: return "Samsung SmartTag";
     case SIG_TILE: return "Tile tracker";
     case SIG_GOOGLE_FMDN: return "Google Find Hub tracker";
+    case SIG_GOOGLE_FMDN_SEPARATED: return "Google Find Hub tracker, away from owner";
+    case SIG_DULT_SEPARATED: return "Tracker, away from owner";
+    case SIG_DULT_NEAR_OWNER: return "Tracker, near owner";
     case SIG_DULT: return "Tracker (unwanted-tracking alert)";
     case SIG_CHIPOLO: return "Chipolo tracker";
     case SIG_FINDMY_ACCESSORY: return "Find My accessory";

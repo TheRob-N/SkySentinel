@@ -668,6 +668,9 @@ static void handleLine(String line) {
     saveAndReboot("factory");
   } else if (line == "reboot") {
     saveAndReboot("reboot");
+  } else if (line == "identify") {   // flash this board's LED for 10 s, as the master's IDENTIFY does
+    identifyUntil = millis() + 10000;
+    Out.println("[node] identifying for 10 s");
   } else if (line == "status") {
     const bool j = g_jsonOn;
     g_jsonOn = true;
@@ -835,6 +838,9 @@ void loop() {
     st.label = cfg.label;
     st.identify = (int32_t)(identifyUntil - now) > 0 || (unpaired && nodePair.blinking(now));
     st.screen_off = paired && cfg.cfg_version && (cfg.node_flags & NF_DISPLAY_OFF);
+    st.stealth = paired && cfg.cfg_version && (cfg.node_flags & NF_STEALTH);
+    st.screen_auto = cfg.cfg_version ? cfg.screen_auto : (uint8_t)SA_NEVER;
+    st.alert_wake = cfg.cfg_version ? cfg.alert_wake : (uint8_t)AW_CRITICAL;
     st.unpaired = unpaired;
     st.pair_offer = unpaired && nodePair.hasOffer(now);
     st.pair_code = nodePair.code();
@@ -862,7 +868,10 @@ void loop() {
     }
 #ifdef LED_BUILTIN
     const bool fast = (int32_t)(identifyUntil - now) > 0 || (unpaired && nodePair.blinking(now));
-    digitalWrite(LED_BUILTIN, fast ? ((now / 125) % 2) : unpaired ? ((now / 600) % 2) : LOW);
+    // Paired: steady on (it's running), or dark in stealth: the node's SCREEN setting on
+    // the master (EDIT on its card) is its LED here. OFF = stealth, IDENTIFY still flashes.
+    const bool stealth = paired && cfg.cfg_version && (cfg.node_flags & NF_DISPLAY_OFF);
+    digitalWrite(LED_BUILTIN, fast ? ((now / 250) % 2) : unpaired ? (now % 2000 < 200) : paired ? !stealth : LOW);
 #endif
   }
 #endif

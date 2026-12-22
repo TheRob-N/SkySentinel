@@ -71,7 +71,8 @@ and place. Details, sources and credits: [docs/detection.md](docs/detection.md).
 | LilyGO T-Embed CC1101 | ESP32-S3 | Sub-GHz band watch and jamming, screen, jog wheel, LED ring, foxhunt | node, master, standalone |
 | CYD / ESP32-32E 2.8" | ESP32 | Touch dashboard, SD log, Classic Bluetooth, speaker, optional GPS | node |
 | ESP32-WROOM-32 DevKit | ESP32 | Classic Bluetooth, more Wi-Fi ears | node |
-| Marauder V8 | ESP32-C5 | A C5 master with a screen and battery (beta: screen and SD not supported yet) | master, standalone, node |
+| Marauder V8 | ESP32-C5 | A C5 master with its own touch dashboard, GPS, SD card and battery (beta) | master, standalone, node |
+| M5Stack Stamp-C5 | ESP32-C5 | A tiny C5 node: 2.4 + 5 GHz Wi-Fi and Bluetooth in a 2 cm square (beta) | node |
 
 Every board of a kind runs the same firmware. Whether it's standalone, the master or a
 node is a setting, so changing roles never needs a reflash. Board guides:
@@ -103,6 +104,7 @@ and no internet needed (SETTINGS > Wi-Fi access point).
 ```
 pio run -e c5 -t upload       # ESP32-C5 DevKitC-1
 pio run -e v8 -t upload       # Marauder V8
+pio run -e stamp -t upload    # M5Stack Stamp-C5
 pio run -e heltec -t upload   # Heltec Wireless Tracker
 pio run -e tembed -t upload   # LilyGO T-Embed CC1101
 pio run -e cyd -t upload      # CYD / ESP32-32E

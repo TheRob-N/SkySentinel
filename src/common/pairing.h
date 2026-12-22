@@ -74,6 +74,10 @@ class MasterPair {
   bool blink(const uint8_t mac[6], uint32_t now);
   void joined(const uint8_t mac[6]);  // its HELLO checked out: done with it
   void status(Print& out, uint32_t now) const;  // ,"pair":{...}
+  // The nodes asking to join, for a screen. state: 0 = too far, 1 = ready (code), 2 = accepted
+  struct View { uint8_t mac[6]; uint16_t id; uint8_t hw; int8_t rssi; uint8_t state; uint32_t code; };
+  size_t list(View* out, size_t max) const;
+  uint32_t secondsLeft(uint32_t now) const { return active(now) ? (until_ - now) / 1000 : 0; }
 
  private:
   struct Cand {

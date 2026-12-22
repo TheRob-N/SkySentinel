@@ -85,7 +85,8 @@ WatchGuard Technologies (firewalls), not WatchGuard Video.
   looks at the satellites. *Jamming:* after learning the normal sky for a minute or
   more, the four strongest satellites fall 10 dB or more under normal (or nearly all
   vanish) for 10 s while the receiver keeps talking. *Spoofing:* the position jumps
-  faster than 1,200 km/h, the GPS clock jumps more than 5 s against the board's own, six
+  faster than 1,200 km/h, the GPS clock jumps more than 5 s against the board's own (only
+  counted with 4 or more satellites in the fix), six
   or more satellites arrive within 3 dB of each other (one transmitter), or they're
   stronger than orbit allows (56 dB-Hz and up). Each raises a red banner and goes in the
   detection log (`gps_jam`, `gps_spoof`); one of each kind per 10 minutes. A garage,
@@ -169,7 +170,8 @@ A device's detail window shows everything its broadcasts say openly:
   channel", "direct message") when the contents can't be read.
 - **MeshCore:** companions, repeaters, room servers and sensors from their adverts:
   name, kind, position (when shared) and how many repeater hops away.
-- **LIVE DEVICES** shows the last 1 min, 5 min, 15 min or 1 hour (`list window <s>`).
+- **LIVE DEVICES** shows the last 1 min, 5 min, 15 min, 1 hour or the whole session
+  (`list window <s>|session`); a category tile lists only that category (`list cat <name>`).
 - **Drone Remote ID, decoded** (Bluetooth and Wi-Fi, C5 / V8 / Heltec): the serial or
   registration number, aircraft type, where the drone is (map link), height, speed and
   heading, where the pilot's controller is and how far that is from the drone, and the
@@ -190,6 +192,54 @@ A device's detail window shows everything its broadcasts say openly:
   attacker uses. Needs the Pentest category on.
 - **Router uptime** (UP FOR) from the beacon's own clock, which runs from the router's
   last restart. Some routers reset or randomise it.
+
+## RING: make a tracker beep (2.2.1)
+
+A tracker hidden on you can be made to play its sound so you can find it: RING in a
+device's details on the web page, or on a tracker's page on the V8 / CYD screen
+(console: `ring <device id>`). The master picks the board that hears it best and does
+Bluetooth LE (not a CYD or Classic DevKit, whose radio is on Classic Bluetooth), which
+connects for a few seconds with its scanning paused:
+
+- **AirTag**: Apple's sound service (7DFC9000-...), characteristic 7DFC9001-..., one byte
+  0xAF (as the open-source AirGuard app sends).
+- **Other Find My items and trackers on the Apple / Google standard** (IETF DULT): the
+  non-owner service 15190001-12F4-C226-88ED-2AC5579F2A85, characteristic
+  8E0C0001-1D68-FB92-BF61-48377421680E, Sound_Start (opcode 0x0300, least significant byte
+  first), answered with Command_Response (0x0302 + opcode + status).
+
+A tracker only rings for a stranger when it's **separated from its owner**, which is the
+case for one hidden on you. One with its owner nearby refuses ("won't ring: near owner").
+Samsung SmartTag keeps its sound behind its owner's account (Tile likely too), so they don't
+ring this way. The answer shows in the device dialog, the EVENTS list and as a notice on
+the screens (ringing, refused, not a tracker that rings, no connection, board busy).
+
+### ASK and RING on the V8 / CYD screen
+
+A Bluetooth LE device's page (DEVICES, tap a row) has **ASK** and, for a tracker, **RING**
+at the top right. ASK has the master connect with its own Bluetooth and read what the
+device says about itself: its name (which then names it on every list), maker, model,
+firmware, battery and how many services it offers. The answer shows on the page as
+"Asked" within a few seconds, or "no answer" when it's out of the master's range or won't
+take a connection (many trackers and phones don't). RING is greyed out for a tracker that
+says it's near its owner. Console: `ask <device id>`.
+
+### Near its owner or away from it
+
+Most trackers say in their broadcast whether their owner is close by, and SkySentinel reads
+it (the OWNER line in a tracker's details, web page and screens):
+
+| Tracker | Near its owner | Away from its owner |
+|---|---|---|
+| AirTag / Find My | short status frame | full key (type 0x12, length 25) |
+| Google Find Hub | Eddystone frame 0x40 | frame 0x41 (unwanted-tracking protection) |
+| Apple / Google standard (DULT, 0xFCB2) | near-owner bit set | bit clear |
+
+A tracker **away from its owner** is the case that matters: one hidden on you looks like
+this. It raises the alert level (the red banner) and RING works on it. One **near its
+owner** is someone's own tracker with their phone close by: it's lower priority, and RING
+is off for it with a note, since it won't ring for anyone else. Tile, SmartTag and Chipolo
+don't say, so their OWNER line is missing and RING stays on.
 
 ## Deployment and following alerts
 
